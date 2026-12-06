@@ -98,7 +98,12 @@ async function runScenario({ fileUrl, durationSeconds, simulateViz }) {
           const now = performance.now();
           samples.push({ t: now, currentTime: audio.currentTime, paused: audio.paused });
           if (observeUntilEnd && audio.ended) break;
-          if (observeUntilEnd && Number.isFinite(audio.duration) && audio.currentTime >= audio.duration - 0.25) break;
+          if (
+            observeUntilEnd &&
+            Number.isFinite(audio.duration) &&
+            audio.currentTime >= audio.duration - 0.25
+          )
+            break;
           await new Promise((r) => setTimeout(r, sampleMs));
         }
 
@@ -112,7 +117,10 @@ async function runScenario({ fileUrl, durationSeconds, simulateViz }) {
         }
 
         const maxGap = deltas.reduce((m, d) => Math.max(m, Math.abs(d.dtWall - d.dtTime)), 0);
-        const stalls = deltas.filter((d) => d.paused || d.dtTime < d.dtWall * 0.5 || Math.abs(d.dtWall - d.dtTime) > allowedDrift);
+        const stalls = deltas.filter(
+          (d) =>
+            d.paused || d.dtTime < d.dtWall * 0.5 || Math.abs(d.dtWall - d.dtTime) > allowedDrift
+        );
 
         return {
           samples: samples.length,
@@ -163,15 +171,39 @@ async function main() {
 
   console.log('\n1) Running WITHOUT simulated visualizer...');
   const noViz = await runScenario({ fileUrl, durationSeconds, simulateViz: false });
-  console.log('  samples:', noViz.samples, 'deltas:', noViz.deltas, 'stalls:', noViz.stalls, 'maxGap(s):', noViz.maxGap.toFixed(3));
+  console.log(
+    '  samples:',
+    noViz.samples,
+    'deltas:',
+    noViz.deltas,
+    'stalls:',
+    noViz.stalls,
+    'maxGap(s):',
+    noViz.maxGap.toFixed(3)
+  );
 
   console.log('\n2) Running WITH simulated visualizer (main-thread work)...');
   const withViz = await runScenario({ fileUrl, durationSeconds, simulateViz: true });
-  console.log('  samples:', withViz.samples, 'deltas:', withViz.deltas, 'stalls:', withViz.stalls, 'maxGap(s):', withViz.maxGap.toFixed(3));
+  console.log(
+    '  samples:',
+    withViz.samples,
+    'deltas:',
+    withViz.deltas,
+    'stalls:',
+    withViz.stalls,
+    'maxGap(s):',
+    withViz.maxGap.toFixed(3)
+  );
 
   console.log('\nComparison:');
   console.log('  stalls without viz:', noViz.stalls, 'with viz:', withViz.stalls);
-  console.log('  maxGap w/o viz:', noViz.maxGap.toFixed(3), 's; with viz:', withViz.maxGap.toFixed(3), 's');
+  console.log(
+    '  maxGap w/o viz:',
+    noViz.maxGap.toFixed(3),
+    's; with viz:',
+    withViz.maxGap.toFixed(3),
+    's'
+  );
 
   if (withViz.stalls > noViz.stalls) {
     console.log('\nResult: visualizer simulation increased stalls — likely a performance impact.');

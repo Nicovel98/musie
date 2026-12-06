@@ -9,6 +9,7 @@ import {
 import { buildYouTubeSearchUrl } from '../utils/letrasUrl';
 import type { Track } from '../types/track';
 import { useFocusTrap } from '../hooks/useFocusTrap';
+import { reportClientError } from '../services/errorReporter';
 
 interface CoverSearchModalProps {
   track: Track;
@@ -42,8 +43,11 @@ export const CoverSearchModal = ({
       .then((options) => {
         if (!cancelled) setCoverOptions(options);
       })
-      .catch(() => {
-        if (!cancelled && !controller.signal.aborted) setCoverOptions([]);
+      .catch((error: unknown) => {
+        if (!cancelled && !controller.signal.aborted) {
+          reportClientError('external-provider', 'cover-provider-search', error);
+          setCoverOptions([]);
+        }
       })
       .finally(() => {
         if (!cancelled) setIsSearching(false);
@@ -85,6 +89,7 @@ export const CoverSearchModal = ({
       onClose();
     } catch (reason) {
       if ((reason as Error)?.name !== 'AbortError') {
+        reportClientError('external-provider', 'cover-provider-download', reason);
         setChoiceError('No se pudo descargar esta portada. Prueba otra opción.');
       }
     } finally {

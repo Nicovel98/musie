@@ -1,4 +1,11 @@
-import { Check, Layers3, Sparkles } from 'lucide-react';
+import { useRef, useState } from 'react';
+import { Check, Download, Layers3, Sparkles, Upload } from 'lucide-react';
+import { usePlayerStore } from '../store/usePlayerStore';
+import {
+  createLibraryBackup,
+  parseLibraryBackup,
+  serializeLibraryBackup,
+} from '../utils/libraryBackup';
 
 type DarkTheme = 'quantum' | 'classic';
 type LightTheme = 'light' | 'light-quantum';
@@ -139,6 +146,79 @@ export const SettingsView = ({
 }: SettingsViewProps) => {
   const orderedDarkThemes = orderThemes(darkThemes, selectedDarkTheme);
   const orderedLightThemes = orderThemes(lightThemes, selectedLightTheme);
+  const [backupStatus, setBackupStatus] = useState<string | null>(null);
+  const [backupError, setBackupError] = useState<string | null>(null);
+  const [pendingImportFile, setPendingImportFile] = useState<File | null>(null);
+  const importInputRef = useRef<HTMLInputElement>(null);
+
+  const exportLibraryBackup = () => {
+    try {
+      const state = usePlayerStore.getState();
+      const backup = createLibraryBackup(state);
+      const blob = new Blob([serializeLibraryBackup(backup)], {
+        type: 'application/json;charset=utf-8',
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `musie-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      setBackupError(null);
+      setBackupStatus('Respaldo creado. Los archivos de audio locales deben importarse de nuevo.');
+    } catch {
+      setBackupStatus(null);
+      setBackupError('No se pudo crear el respaldo.');
+    }
+  };
+
+  const prepareLibraryImport = async (file: File) => {
+    setBackupStatus(null);
+    setBackupError(null);
+
+    if (file.size > 10 * 1024 * 1024) {
+      setBackupError('El respaldo supera el límite permitido de 10 MB.');
+      return;
+    }
+
+    try {
+      parseLibraryBackup(await file.text());
+      setPendingImportFile(file);
+    } catch (error) {
+      setBackupError(error instanceof Error ? error.message : 'No se pudo leer el respaldo.');
+    }
+  };
+
+  const confirmLibraryImport = async () => {
+    if (!pendingImportFile) return;
+
+    try {
+      const backup = parseLibraryBackup(await pendingImportFile.text());
+      usePlayerStore.setState({
+        libraryTracks: backup.libraryTracks,
+        playlistTracks: backup.playlistTracks,
+        favoriteTrackIds: backup.favoriteTrackIds,
+        albums: backup.albums,
+        playlists: backup.playlists,
+        volume: backup.volume,
+        eqBands: backup.eqBands,
+        eqPreset: backup.eqPreset,
+        eqEnabled: backup.eqEnabled,
+        shuffleEnabled: backup.shuffleEnabled,
+        repeatMode: backup.repeatMode,
+      });
+      setPendingImportFile(null);
+      setBackupError(null);
+      setBackupStatus(
+        'Respaldo restaurado. Los archivos de audio locales deben volver a importarse.'
+      );
+      if (importInputRef.current) importInputRef.current.value = '';
+    } catch (error) {
+      setBackupError(error instanceof Error ? error.message : 'No se pudo restaurar el respaldo.');
+    }
+  };
   return (
     <div className="h-full overflow-y-auto custom-scrollbar px-4 py-5 md:px-6 lg:px-8">
       <div className="mx-auto flex w-full max-w-5xl flex-col gap-6 pb-8">
@@ -219,6 +299,96 @@ export const SettingsView = ({
               </button>
             </div>
           </div>
+        </section>
+
+        <section className="space-y-4 rounded-[28px] border border-[var(--glass-border)] bg-[var(--glass-bg)] p-5 shadow-[var(--glass-shadow)] backdrop-blur-xl">
+          <div className="space-y-1">
+            <p className="text-xs font-black uppercase tracking-[0.28em] text-[var(--text-muted)]">
+              Respaldo local
+            </p>
+            <p className="max-w-2xl text-sm leading-6 text-[var(--text-main)]/90">
+              Exporta la biblioteca, favoritos, playlists, álbumes y preferencias. Los archivos de
+              audio locales y las portadas incrustadas no se incluyen.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap gap-3">
+            <button
+              type="button"
+              onClick={exportLibraryBackup}
+              className="inline-flex items-center gap-2 rounded-full border border-[var(--accent-primary)]/30 bg-[var(--accent-primary)]/12 px-4 py-2.5 text-sm font-black text-[var(--text-main)] transition hover:bg-[var(--accent-primary)]/20"
+            >
+              <Download size={17} />
+              Descargar respaldo
+            </button>
+            <button
+              type="button"
+              onClick={() => importInputRef.current?.click()}
+              className="inline-flex items-center gap-2 rounded-full border border-[var(--glass-border)] px-4 py-2.5 text-sm font-black text-[var(--text-main)] transition hover:bg-[var(--bg-elevated)]"
+            >
+              <Upload size={17} />
+              Restaurar respaldo
+            </button>
+            <input
+              ref={importInputRef}
+              type="file"
+              accept="application/json,.json"
+              className="hidden"
+              onChange={(event) => {
+                const file = event.currentTarget.files?.[0];
+                if (file) void prepareLibraryImport(file);
+              }}
+            />
+          </div>
+
+          {pendingImportFile && (
+            <div
+              role="alertdialog"
+              aria-modal="true"
+              aria-labelledby="backup-import-confirm-title"
+              className="rounded-2xl border border-amber-400/30 bg-amber-400/10 p-4"
+            >
+              <p
+                id="backup-import-confirm-title"
+                className="text-sm font-black text-[var(--text-main)]"
+              >
+                Restaurar «{pendingImportFile.name}»
+              </p>
+              <p className="mt-1 text-sm text-[var(--text-muted)]">
+                Esta acción reemplazará la biblioteca y las playlists actuales.
+              </p>
+              <div className="mt-3 flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingImportFile(null);
+                    if (importInputRef.current) importInputRef.current.value = '';
+                  }}
+                  className="rounded-full border border-[var(--glass-border)] px-3 py-2 text-sm font-bold text-[var(--text-main)]"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void confirmLibraryImport()}
+                  className="rounded-full bg-[var(--accent-primary)] px-3 py-2 text-sm font-black text-[var(--bg-main)]"
+                >
+                  Restaurar
+                </button>
+              </div>
+            </div>
+          )}
+
+          {backupStatus && (
+            <p role="status" className="text-sm font-semibold text-[var(--accent-primary)]">
+              {backupStatus}
+            </p>
+          )}
+          {backupError && (
+            <p role="alert" className="text-sm font-semibold text-red-400">
+              {backupError}
+            </p>
+          )}
         </section>
 
         <section className="rounded-[28px] border border-[var(--glass-border)] bg-[var(--glass-bg)] p-5 shadow-[var(--glass-shadow)] backdrop-blur-xl">

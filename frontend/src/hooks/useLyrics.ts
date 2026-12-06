@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { fetchAutomaticLyrics } from '../store/lyricsProvider';
 import { deleteCachedLyrics, readCachedLyrics, writeCachedLyrics } from '../store/lyricsStorage';
+import { reportClientError } from '../services/errorReporter';
 import type { LyricsDocument } from '../types/lyrics';
 import type { Track } from '../types/track';
 
@@ -53,6 +54,7 @@ export const useLyrics = (
       })
       .catch((reason) => {
         if (active && (reason as Error)?.name !== 'AbortError') {
+          reportClientError('persistence', 'lyrics-cache-read', reason);
           setError('No se pudieron leer las lyrics guardadas localmente.');
         }
       });
@@ -84,6 +86,7 @@ export const useLyrics = (
       try {
         await saveLyrics(nextLyrics);
       } catch (reason) {
+        reportClientError('persistence', 'lyrics-cache-write', reason);
         setError('No se pudieron guardar las lyrics localmente.');
         throw reason;
       }
@@ -99,19 +102,28 @@ export const useLyrics = (
     setIsLoading(true);
     setError(null);
     try {
-      const result = await fetchAutomaticLyrics(track, controller.signal);
+      let result: LyricsDocument | null;
+      try {
+        result = await fetchAutomaticLyrics(track, controller.signal);
+      } catch (reason) {
+        if ((reason as Error)?.name !== 'AbortError') {
+          reportClientError('external-provider', 'lyrics-provider-search', reason);
+          setError('No se pudo consultar LRCLIB. Revisa tu conexión e inténtalo de nuevo.');
+        }
+        return null;
+      }
+
       if (controller.signal.aborted) return null;
       if (!result) {
         setError('No se encontraron lyrics para esta canción.');
         return null;
       }
-      await saveLyricsWithError(result);
-      return result;
-    } catch (reason) {
-      if ((reason as Error)?.name !== 'AbortError') {
-        setError('No se pudo consultar LRCLIB. Revisa tu conexión e inténtalo de nuevo.');
+      try {
+        await saveLyricsWithError(result);
+      } catch {
+        return null;
       }
-      return null;
+      return result;
     } finally {
       if (requestControllerRef.current === controller) {
         requestControllerRef.current = null;

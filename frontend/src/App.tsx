@@ -5,7 +5,9 @@ import { useProgress } from './hooks/useProgress';
 import { useMediaQuery } from './hooks/useMediaQuery';
 import { usePlayerStore } from './store/usePlayerStore';
 import { readTrackMetadata } from './store/trackMetadata';
+import { reportClientError } from './services/errorReporter';
 import type { Track } from './types/track';
+import { getExternalAudioErrorMessage } from './utils/externalAudioError';
 
 import type { View } from './types/navigation';
 type LibraryTab = 'library' | 'favorites' | 'playlist';
@@ -50,6 +52,7 @@ function App() {
     return storedSection === 'albums' || storedSection === 'lyrics' ? storedSection : 'tracks';
   });
   const [selectedLyricsTrack, setSelectedLyricsTrack] = useState<Track | null>(null);
+  const [externalAudioError, setExternalAudioError] = useState<string | null>(null);
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
     if (typeof window === 'undefined') return 'dark';
 
@@ -138,7 +141,7 @@ function App() {
       if (cancelled) return;
       coverMigrationStartedRef.current = true;
       void optimizeStoredCovers().catch((error) => {
-        console.error('[storage] failed to optimize stored covers', error);
+        reportClientError('persistence', 'cover-optimization', error);
       });
     };
 
@@ -226,11 +229,16 @@ function App() {
     if (!audioUrl) return;
 
     const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), EXTERNAL_AUDIO_TIMEOUT_MS);
+    let timedOut = false;
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, EXTERNAL_AUDIO_TIMEOUT_MS);
     let active = true;
 
     const loadExternalTrack = async () => {
       try {
+        setExternalAudioError(null);
         const decodedUrl = decodeURIComponent(audioUrl);
         const externalUrl = new URL(decodedUrl, window.location.href);
         if (!['http:', 'https:'].includes(externalUrl.protocol)) {
@@ -280,9 +288,13 @@ function App() {
           addedAt: Date.now(),
           source: 'external',
         });
+        window.clearTimeout(timeoutId);
+        setExternalAudioError(null);
       } catch (error) {
-        if (active && !controller.signal.aborted) {
-          console.debug('[audio-event] external audio load failed', error);
+        if (active) {
+          window.clearTimeout(timeoutId);
+          reportClientError('audio', 'external-audio-load', error);
+          setExternalAudioError(getExternalAudioErrorMessage(error, timedOut));
         }
       }
     };
@@ -318,6 +330,8 @@ function App() {
       showSidebar={showSidebar}
       sidebarPinned={sidebarPinned}
       setSidebarPinned={setSidebarPinned}
+      externalAudioError={externalAudioError}
+      clearExternalAudioError={() => setExternalAudioError(null)}
     />
   );
 }

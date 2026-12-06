@@ -1,5 +1,6 @@
 import type { LyricsDocument } from '../types/lyrics';
 import { normalizeLyricsDocument, parseLyricsText } from '../types/lyrics';
+import { createExternalRequest, fetchExternal } from '../services/externalServices';
 
 interface LrclibResponse {
   id?: number;
@@ -25,11 +26,7 @@ export const fetchAutomaticLyrics = async (
   track: { title: string; artist: string; album?: string; durationSeconds?: number },
   signal?: AbortSignal
 ): Promise<LyricsDocument | null> => {
-  const controller = new AbortController();
-  const timeoutId = globalThis.setTimeout(() => controller.abort(), 8000);
-  const abort = () => controller.abort();
-  signal?.addEventListener('abort', abort, { once: true });
-  if (signal?.aborted) controller.abort();
+  const request = createExternalRequest(signal);
 
   try {
     const query = new URLSearchParams({
@@ -41,8 +38,8 @@ export const fetchAutomaticLyrics = async (
       query.set('duration', String(track.durationSeconds));
     }
 
-    const response = await fetch(`${LRCLIB_ENDPOINT}?${query}`, {
-      signal: controller.signal,
+    const response = await fetchExternal(`${LRCLIB_ENDPOINT}?${query}`, {
+      signal: request.signal,
       headers: { Accept: 'application/json' },
     });
     if (!response.ok) return null;
@@ -74,7 +71,6 @@ export const fetchAutomaticLyrics = async (
     const document = parseLyricsText(lyricsText, 'automatic', 'lrclib');
     return normalizeLyricsDocument(document);
   } finally {
-    globalThis.clearTimeout(timeoutId);
-    signal?.removeEventListener('abort', abort);
+    request.dispose();
   }
 };

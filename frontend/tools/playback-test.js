@@ -87,7 +87,11 @@ async function run() {
                 // @ts-ignore
                 const hw = window.Howler._howls[0];
                 if (hw && typeof hw.on === 'function') {
-                  try { hw.on('end', () => { window.__playback_done = true; }); } catch (e) {}
+                  try {
+                    hw.on('end', () => {
+                      window.__playback_done = true;
+                    });
+                  } catch (e) {}
                 }
               } catch (e) {}
             }
@@ -112,7 +116,8 @@ async function run() {
           // or when duration is known and currentTime is at the end.
           if (
             observeUntilEnd &&
-            (typeof window.__playback_done !== 'undefined' && window.__playback_done === true || (Number.isFinite(audio.duration) && audio.currentTime >= audio.duration - 0.25))
+            ((typeof window.__playback_done !== 'undefined' && window.__playback_done === true) ||
+              (Number.isFinite(audio.duration) && audio.currentTime >= audio.duration - 0.25))
           )
             break;
           await new Promise((r) => setTimeout(r, sampleMs));
@@ -126,7 +131,10 @@ async function run() {
         }
 
         const maxGap = deltas.reduce((m, d) => Math.max(m, Math.abs(d.dtWall - d.dtTime)), 0);
-        const stalls = deltas.filter((d) => d.paused || d.dtTime < d.dtWall * 0.5 || Math.abs(d.dtWall - d.dtTime) > allowedDrift);
+        const stalls = deltas.filter(
+          (d) =>
+            d.paused || d.dtTime < d.dtWall * 0.5 || Math.abs(d.dtWall - d.dtTime) > allowedDrift
+        );
 
         return {
           samples: samples.length,
@@ -161,4 +169,6 @@ async function run() {
   }
 }
 
-run().then((code) => process.exit(code)).catch(() => process.exit(3));
+run()
+  .then((code) => process.exit(code))
+  .catch(() => process.exit(3));

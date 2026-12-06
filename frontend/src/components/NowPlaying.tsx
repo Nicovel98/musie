@@ -208,16 +208,17 @@ export const NowPlaying = ({
           <div className="flex items-center justify-between shrink-0 px-1 py-1">
             <button
               onClick={() => setView('library')}
+              aria-label="Volver a la biblioteca"
               className="p-2 -ml-2 text-[var(--text-main)] opacity-40 hover:opacity-100 transition-all active:scale-90"
             >
               <ChevronDown size={28} strokeWidth={2.5} />
             </button>
-            <span className="text-[9px] uppercase tracking-[0.5em] text-[var(--text-main)] opacity-30 font-black">
+            <span className="text-[9px] uppercase tracking-[0.5em] text-[var(--text-main)] opacity-70 font-black">
               Now Playing
             </span>
-            <button className="text-[var(--text-main)] opacity-40 hover:opacity-100 transition-colors">
+            <span aria-hidden="true" className="text-[var(--text-main)] opacity-40">
               <MoreHorizontal size={22} />
-            </button>
+            </span>
             <LyricsPanel
               track={currentTrack}
               seek={seek}
@@ -389,23 +390,23 @@ export const NowPlaying = ({
             <div className="flex items-center justify-between shrink-0 px-1 py-1">
               <button
                 onClick={() => setView('library')}
+                aria-label="Volver a la biblioteca"
                 className="p-2 -ml-2 text-[var(--text-main)] opacity-40 hover:opacity-100 transition-all active:scale-90"
               >
                 <ChevronDown size={28} strokeWidth={2.5} />
               </button>
-              <span className="text-[9px] uppercase tracking-[0.5em] text-[var(--text-main)] opacity-30 font-black">
+              <span className="text-[9px] uppercase tracking-[0.5em] text-[var(--text-main)] opacity-70 font-black">
                 Now Playing
               </span>
-              <button className="text-[var(--text-main)] opacity-40 hover:opacity-100 transition-colors">
+              <span aria-hidden="true" className="text-[var(--text-main)] opacity-40">
                 <MoreHorizontal size={22} />
-              </button>
+              </span>
             </div>
 
             <div className="grid flex-1 min-h-0 grid-cols-[minmax(0,0.42fr)_minmax(0,0.58fr)] gap-2">
               <section className="flex min-h-0 flex-col gap-2 p-1">
                 <button
                   onClick={() => featuredTrack && setTrack(featuredTrack)}
-                  aria-label="Play featured track"
                   className="group relative flex-1 min-h-0 overflow-hidden rounded-[24px] border border-[var(--glass-border)] bg-[var(--bg-elevated)] shadow-[0_30px_70px_rgba(0,0,0,0.32)] transition-transform duration-500 hover:scale-[1.01] active:scale-[0.98]"
                 >
                   <div className="absolute inset-0 bg-gradient-to-br from-blue-500/15 via-transparent to-purple-500/15 mix-blend-screen" />
@@ -486,22 +487,22 @@ export const NowPlaying = ({
           <div className="w-full flex justify-between items-center shrink-0 px-2 py-2">
             <button
               onClick={() => setView('library')}
+              aria-label="Volver a la biblioteca"
               className="p-2 -ml-2 text-[var(--text-main)] opacity-40 hover:opacity-100 transition-all active:scale-90"
             >
               <ChevronDown size={32} strokeWidth={2.5} />
             </button>
-            <span className="text-[10px] uppercase tracking-[0.5em] text-[var(--text-main)] opacity-30 font-black">
+            <span className="text-[10px] uppercase tracking-[0.5em] text-[var(--text-main)] opacity-70 font-black">
               Now Playing
             </span>
-            <button className="text-[var(--text-main)] opacity-40 hover:opacity-100 transition-colors">
+            <span aria-hidden="true" className="text-[var(--text-main)] opacity-40">
               <MoreHorizontal size={24} />
-            </button>
+            </span>
           </div>
 
           <div className="flex-1 w-full flex flex-col items-center justify-center gap-4 min-h-0">
             <button
               onClick={() => featuredTrack && setTrack(featuredTrack)}
-              aria-label="Play featured track"
               className="group relative w-full max-w-[320px] aspect-square rounded-[42px] overflow-hidden border border-[var(--glass-border)] bg-[var(--bg-elevated)] shadow-[0_45px_90px_rgba(0,0,0,0.38)] transition-transform duration-500 hover:scale-[1.02] active:scale-[0.98]"
             >
               <div className="absolute inset-0 bg-[radial-gradient(circle_at_top,rgba(255,255,255,0.16),transparent_38%),linear-gradient(135deg,rgba(59,130,246,0.16),transparent_45%,rgba(168,85,247,0.14))]" />
@@ -590,16 +591,17 @@ export const NowPlaying = ({
         <div className="w-full flex justify-between items-center shrink-0 px-2 py-2">
           <button
             onClick={() => setView('library')}
+            aria-label="Volver a la biblioteca"
             className="p-2 -ml-2 text-[var(--text-main)] opacity-40 hover:opacity-100 transition-all active:scale-90"
           >
             <ChevronDown size={32} strokeWidth={2.5} />
           </button>
-          <span className="text-[10px] uppercase tracking-[0.5em] text-[var(--text-main)] opacity-30 font-black">
+          <span className="text-[10px] uppercase tracking-[0.5em] text-[var(--text-main)] opacity-70 font-black">
             Now Playing
           </span>
-          <button className="text-[var(--text-main)] opacity-40 hover:opacity-100 transition-colors">
+          <span aria-hidden="true" className="text-[var(--text-main)] opacity-40">
             <MoreHorizontal size={24} />
-          </button>
+          </span>
         </div>
 
         {/* 3. PORTADA GIGANTE (Efecto Glass - Responsivo) */}

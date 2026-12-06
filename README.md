@@ -38,9 +38,9 @@ desde el navegador, sin crear una cuenta.
 
 ## 💜 Por qué Musie
 
-| Privacidad                                                        | Control                                                              | Experiencia                                                      |
-| ----------------------------------------------------------------- | -------------------------------------------------------------------- | ---------------------------------------------------------------- |
-| Tus archivos se procesan localmente y no salen de tu dispositivo. | Ecualizador paramétrico, visualizador y controles de audio precisos. | Interfaz clara, responsive y optimizada para escritorio y móvil. |
+| Privacidad                                                                                                | Control                                                              | Experiencia                                                      |
+| --------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| Los archivos importados se guardan localmente; algunas funciones opcionales consultan servicios externos. | Ecualizador paramétrico, visualizador y controles de audio precisos. | Interfaz clara, responsive y optimizada para escritorio y móvil. |
 
 ## 🎶 Playlists que se adaptan a ti
 
@@ -83,15 +83,101 @@ jerarquía visual, controles accesibles y una navegación más cómoda.
 
 ## 🚀 Instalación local
 
+### Requisitos
+
+- Node.js 24 o superior.
+- npm 11.12.0, definido en `frontend/package.json`.
+- No se requieren variables de entorno ni credenciales para ejecutar la aplicación.
+
+La versión de Node.js del repositorio está indicada en `.nvmrc`. Si tienes
+`nvm`, selecciónala desde la raíz del proyecto:
+
 ```bash
+nvm use
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
 
-Después, abre [http://localhost:5173](http://localhost:5173) en tu navegador.
+Sin `nvm`, instala Node.js 24 o superior y npm 11.12.0; después ejecuta los
+comandos desde `frontend/`. Vite inicia el servidor local en
+[http://localhost:5173](http://localhost:5173).
 
-La demo se publica automáticamente mediante **GitHub Actions + GitHub Pages**.
+### Scripts disponibles
+
+Ejecuta estos comandos desde `frontend/`:
+
+| Comando                          | Descripción                                                                 |
+| -------------------------------- | --------------------------------------------------------------------------- |
+| `npm run dev`                    | Inicia el servidor de desarrollo de Vite.                                   |
+| `npm run build`                  | Comprueba TypeScript y genera la aplicación de producción en `dist/`.       |
+| `npm run preview`                | Sirve localmente el build de producción.                                    |
+| `npm run lint`                   | Ejecuta ESLint.                                                             |
+| `npm run format`                 | Formatea los archivos con Prettier.                                         |
+| `npm run format:check`           | Comprueba el formato sin modificar archivos.                                |
+| `npm run audit:dependencies`     | Audita dependencias de producción con `npm audit`.                          |
+| `npm test`                       | Ejecuta la suite de pruebas unitarias con Vitest.                           |
+| `npm run test:coverage`          | Genera cobertura para los módulos seleccionados del proyecto.               |
+| `npm run test:smoke`             | Comprueba rutas y recursos principales del build de producción.             |
+| `npm run test:a11y`              | Ejecuta comprobaciones automatizadas de accesibilidad con axe y Playwright. |
+| `npm run test:responsive`        | Comprueba la interfaz en cuatro tamaños de viewport.                        |
+| `node ./tools/bundle-budget.mjs` | Informa el tamaño de los chunks y verifica el presupuesto del entrypoint.   |
+
+Los scripts `test:smoke`, `test:a11y` y `test:responsive`, además del presupuesto
+del bundle, requieren primero `npm run build`. Las pruebas extendidas de
+reproducción están descritas en [docs/PLAYBACK_TESTS.md](docs/PLAYBACK_TESTS.md).
+
+## 🏗️ Arquitectura y datos locales
+
+Musie es una aplicación frontend; no requiere una cuenta ni un servidor propio.
+La interfaz está en `frontend/src/components/`, el estado y la lógica del
+reproductor en `frontend/src/store/`, y las utilidades y servicios compartidos
+en `frontend/src/utils/` y `frontend/src/services/`.
+
+- Zustand coordina la biblioteca, la cola, la reproducción y las preferencias.
+- IndexedDB conserva el estado local y los datos de audio importados. El esquema
+  persistido está versionado y se migra al rehidratar la aplicación.
+- El navegador puede limitar o eliminar almacenamiento local. Exporta un
+  respaldo periódicamente si necesitas conservar playlists y preferencias.
+- **Ajustes → Descargar respaldo** genera un JSON con metadatos de canciones,
+  playlists, álbumes, favoritos y preferencias del reproductor.
+- El respaldo JSON no contiene los archivos de audio ni las portadas guardadas
+  como datos incrustados. Conserva los archivos originales por separado; al
+  restaurar, las canciones locales deben seguir disponibles en el almacenamiento
+  del navegador o volver a importarse.
+
+## 🔐 Privacidad y servicios externos
+
+Los archivos de audio importados se procesan y almacenan en el navegador; Musie
+no los sube a un servidor propio. Algunas funciones sí requieren Internet y
+envían metadatos de la canción a servicios de terceros:
+
+- La búsqueda de letras consulta **LRCLIB** con el título y el artista; también
+  puede incluir el álbum y la duración.
+- La búsqueda automática de portadas consulta **iTunes** y, si hace falta,
+  **Deezer**, usando el título y el artista; la imagen elegida se descarga desde
+  su proveedor.
+- Si reproduces audio desde una URL externa, el navegador solicita el recurso
+  al servidor indicado por esa URL.
+
+Estas consultas están sujetas a la disponibilidad y a las políticas de los
+respectivos proveedores. Musie no integra telemetría remota: los errores
+técnicos se registran en la consola del navegador usando campos limitados
+(categoría, contexto, fecha y tipo general de error), sin enviar el mensaje o
+el stack del error a un servicio de analítica.
+
+## 📲 PWA y publicación
+
+Musie puede instalarse como aplicación web progresiva (PWA). El service worker
+precarga los recursos de la aplicación incluidos en el build; esto no garantiza
+que las búsquedas de letras, portadas ni las URLs de audio externas funcionen
+sin conexión.
+
+La demo se publica en [GitHub Pages](https://nicovel98.github.io/musie/). Un
+push a `main` o una ejecución manual del workflow de GitHub Actions instala
+dependencias y ejecuta la auditoría de dependencias, lint, pruebas unitarias,
+build, presupuesto del bundle, accesibilidad, pruebas responsive y smoke test
+antes de desplegar. La ruta base de producción es `/musie/`.
 
 ## 🛠️ Stack tecnológico
 

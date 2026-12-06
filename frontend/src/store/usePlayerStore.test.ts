@@ -146,6 +146,101 @@ describe('usePlayerStore favorites', () => {
     });
   });
 
+  it('reports a persistent storage write failure', async () => {
+    const storageErrorListener = vi.fn();
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.stubGlobal('window', new EventTarget());
+    window.addEventListener('musie-storage-error', storageErrorListener);
+    vi.mocked(set).mockRejectedValueOnce(new Error('disk write failed'));
+
+    usePlayerStore.getState().toggleTrackFavorite('storage-failure');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(storageErrorListener).toHaveBeenCalledTimes(1);
+    expect(consoleError).toHaveBeenCalledWith(
+      '[musie:error]',
+      expect.objectContaining({
+        category: 'persistence',
+        context: 'player-state-persist',
+        errorType: 'Error',
+        timestamp: expect.any(String),
+      })
+    );
+    expect(JSON.stringify(consoleError.mock.calls)).not.toContain('disk write failed');
+
+    window.removeEventListener('musie-storage-error', storageErrorListener);
+    vi.unstubAllGlobals();
+    consoleError.mockRestore();
+  });
+
+  it('migrates corrupted persisted arrays to a safe state', async () => {
+    await set('musie-pwa-storage', {
+      version: 8,
+      state: {
+        libraryTracks: [
+          {
+            id: 'valid-track',
+            title: 'Valid',
+            artist: 'Artist',
+            coverUrl: '/cover.jpg',
+            audioUrl: 'https://example.com/audio.mp3',
+            source: 'remote',
+          },
+          { title: 'Missing identity fields' },
+        ],
+        playlistTracks: 'not-an-array',
+        favoriteTrackIds: ['track-1', null, 'track-1'],
+        shuffleHistoryIds: ['track-1', 42],
+        volume: 400,
+        seek: -20,
+        repeatMode: 'invalid',
+        playbackContext: 'invalid',
+        eqPreset: 'invalid',
+        eqBands: [{ gain: 99 }],
+        eqEnabled: 'invalid',
+        shuffleEnabled: 'invalid',
+        albums: [{ name: 'Missing identity fields' }],
+        playlists: [{ name: 'Missing identity fields' }],
+      },
+    });
+
+    await usePlayerStore.persist.rehydrate();
+
+    const state = usePlayerStore.getState();
+    expect(state.libraryTracks).toHaveLength(1);
+    expect(state.libraryTracks[0].id).toBe('valid-track');
+    expect(state.playlistTracks).toEqual([]);
+    expect(state.favoriteTrackIds).toEqual(['track-1']);
+    expect(state.shuffleHistoryIds).toEqual(['track-1']);
+    expect(state.volume).toBe(1);
+    expect(state.seek).toBe(0);
+    expect(state.repeatMode).toBe('off');
+    expect(state.playbackContext).toBe('library');
+    expect(state.eqPreset).toBe('flat');
+    expect(state.eqBands[0].gain).toBe(12);
+    expect(state.eqEnabled).toBe(true);
+    expect(state.shuffleEnabled).toBe(false);
+    expect(state.albums).toEqual([]);
+    expect(state.playlists).toEqual([]);
+  });
+
+  it('restores persisted volume and equalizer enabled state', async () => {
+    await set('musie-pwa-storage', {
+      version: 9,
+      state: {
+        volume: 0.73,
+        eqEnabled: false,
+        eqPreset: 'rock',
+      },
+    });
+
+    await usePlayerStore.persist.rehydrate();
+
+    expect(usePlayerStore.getState().volume).toBe(0.73);
+    expect(usePlayerStore.getState().eqEnabled).toBe(false);
+    expect(usePlayerStore.getState().eqPreset).toBe('rock');
+  });
+
   it('persists playback context and restores the current track without autoplay', async () => {
     const track = {
       id: 'track-current',
@@ -317,7 +412,12 @@ describe('usePlayerStore favorites', () => {
 
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(await get('musie-pwa-storage')).toMatchObject({
-      state: { playlists: [expect.objectContaining({ name: 'Road trip' })] },
+      state: {
+        playlists: [
+          expect.objectContaining({ name: 'Road trip updated' }),
+          expect.objectContaining({ name: 'Road trip updated (copia)' }),
+        ],
+      },
     });
 
     usePlayerStore.getState().deletePlaylist(savedPlaylist.id);

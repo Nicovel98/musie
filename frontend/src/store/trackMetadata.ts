@@ -1,4 +1,5 @@
 import type { Track } from '../types/track';
+import { createExternalRequest, fetchExternal } from '../services/externalServices';
 
 interface ParsedTags {
   title?: string;
@@ -194,7 +195,7 @@ const readBlobAsDataUrl = (blob: Blob, signal?: AbortSignal) =>
   });
 
 const fetchImageAsDataUrl = async (url: string, signal: AbortSignal) => {
-  const response = await fetch(url, { signal });
+  const response = await fetchExternal(url, { signal });
   if (!response.ok) return null;
   const contentLength = Number(response.headers.get('content-length'));
   if (Number.isFinite(contentLength) && contentLength > MAX_DOWNLOADED_COVER_BYTES) {
@@ -242,11 +243,7 @@ export const findAutomaticCoverOptions = async (
   const artist = track.artist.trim();
   if (!title) return [];
 
-  const controller = new AbortController();
-  const abort = () => controller.abort();
-  signal?.addEventListener('abort', abort, { once: true });
-  if (signal?.aborted) controller.abort();
-  const timeoutId = window.setTimeout(() => controller.abort(), 8000);
+  const request = createExternalRequest(signal);
   const genericArtists = new Set(['archivo local', 'audio externo', 'unknown artist', 'unknown']);
 
   try {
@@ -255,13 +252,13 @@ export const findAutomaticCoverOptions = async (
       new Set([title, title.replace(/[-_]+/g, ' '), title.replace(/\s+/g, ' ')])
     );
     const readableTitle = titleVariants[1] ?? title;
-    const itunesResponse = await fetch(
+    const itunesResponse = await fetchExternal(
       `https://itunes.apple.com/search?${new URLSearchParams({
         term: genericArtists.has(normalizedArtist) ? readableTitle : `${readableTitle} ${artist}`,
         entity: 'song',
         limit: '8',
       })}`,
-      { signal: controller.signal }
+      { signal: request.signal }
     );
 
     if (itunesResponse.ok) {
@@ -295,9 +292,9 @@ export const findAutomaticCoverOptions = async (
     let results: DeezerSearchResponse['data'] = [];
 
     for (const query of queries) {
-      const response = await fetch(
+      const response = await fetchExternal(
         `https://api.deezer.com/search?${new URLSearchParams({ q: query, limit: '8' })}`,
-        { signal: controller.signal }
+        { signal: request.signal }
       );
       if (!response.ok) continue;
 
@@ -335,22 +332,16 @@ export const findAutomaticCoverOptions = async (
 
     return Array.from(new Map(options.map((option) => [option.imageUrl, option])).values());
   } finally {
-    window.clearTimeout(timeoutId);
-    signal?.removeEventListener('abort', abort);
+    request.dispose();
   }
 };
 
 export const downloadAutomaticCover = async (imageUrl: string, signal?: AbortSignal) => {
-  const controller = new AbortController();
-  const abort = () => controller.abort();
-  signal?.addEventListener('abort', abort, { once: true });
-  if (signal?.aborted) controller.abort();
-  const timeoutId = window.setTimeout(() => controller.abort(), 8000);
+  const request = createExternalRequest(signal);
   try {
-    return await fetchImageAsDataUrl(imageUrl, controller.signal);
+    return await fetchImageAsDataUrl(imageUrl, request.signal);
   } finally {
-    window.clearTimeout(timeoutId);
-    signal?.removeEventListener('abort', abort);
+    request.dispose();
   }
 };
 

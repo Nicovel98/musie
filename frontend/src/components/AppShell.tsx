@@ -48,6 +48,8 @@ interface AppShellProps {
   showSidebar: boolean;
   sidebarPinned: boolean;
   setSidebarPinned: (value: boolean) => void;
+  externalAudioError: string | null;
+  clearExternalAudioError: () => void;
 }
 
 export const AppShell = ({
@@ -71,6 +73,8 @@ export const AppShell = ({
   showSidebar,
   sidebarPinned,
   setSidebarPinned,
+  externalAudioError,
+  clearExternalAudioError,
 }: AppShellProps) => {
   const [coverSearchTrack, setCoverSearchTrack] = useState<Track | null>(null);
   const updateTrackMetadata = usePlayerStore((state) => state.updateTrackMetadata);
@@ -87,6 +91,28 @@ export const AppShell = ({
 
   return (
     <div className="flex flex-col h-screen w-full bg-[var(--bg-main)] text-[var(--text-main)] overflow-hidden font-sans transition-colors duration-500 relative">
+      <a
+        href="#main-content"
+        className="sr-only z-[100] rounded-lg bg-[var(--bg-main)] px-4 py-3 text-[var(--text-main)] focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:outline-2 focus:outline-offset-2 focus:outline-[var(--accent-primary)]"
+      >
+        Saltar al contenido principal
+      </a>
+      {externalAudioError && (
+        <div
+          role="alert"
+          className="fixed left-3 right-3 top-3 z-[80] flex items-start gap-3 rounded-2xl border border-red-400/30 bg-[var(--bg-main)] px-4 py-3 text-sm text-[var(--text-main)] shadow-2xl sm:left-1/2 sm:right-auto sm:w-full sm:max-w-xl sm:-translate-x-1/2"
+        >
+          <p className="flex-1">{externalAudioError}</p>
+          <button
+            type="button"
+            onClick={clearExternalAudioError}
+            aria-label="Cerrar mensaje de audio externo"
+            className="shrink-0 rounded-full px-2 py-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-main)]"
+          >
+            Cerrar
+          </button>
+        </div>
+      )}
       <div className="flex flex-1 overflow-hidden relative">
         {showSidebar && (
           <div className="hidden lg:flex h-full shrink-0 border-r border-[var(--sidebar-border)] h-sm:hidden lg-h-sm:hidden">
@@ -105,7 +131,11 @@ export const AppShell = ({
           </div>
         )}
 
-        <main className="flex-1 relative overflow-hidden bg-[var(--bg-main)]">
+        <main
+          id="main-content"
+          tabIndex={-1}
+          className="flex-1 relative overflow-hidden bg-[var(--bg-main)]"
+        >
           <Suspense
             fallback={
               <div className="flex h-full items-center justify-center text-sm text-[var(--text-muted)]">

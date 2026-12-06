@@ -185,7 +185,9 @@ async function runScenarioOnApp({ browser, appUrl, durationSeconds }) {
     try {
       pageLogs.push({ type: msg.type(), text: msg.text(), location: msg.location() });
     } catch (e) {
-      try { pageLogs.push({ type: 'error', text: String(msg), location: null }); } catch {}
+      try {
+        pageLogs.push({ type: 'error', text: String(msg), location: null });
+      } catch {}
     }
   });
   // Navigate to the app URL from the node process (avoids destroying evaluate context)
@@ -241,7 +243,13 @@ async function runScenarioOnApp({ browser, appUrl, durationSeconds }) {
 
   // Additionally try user-gesture like clicks + Space to bypass autoplay restrictions
   try {
-    const playSelectors = ['button.play', 'button[aria-label="Play"]', '[data-testid="play"]', '.player-play', '.play-btn'];
+    const playSelectors = [
+      'button.play',
+      'button[aria-label="Play"]',
+      '[data-testid="play"]',
+      '.player-play',
+      '.play-btn',
+    ];
     let clicked = false;
     for (const sel of playSelectors) {
       try {
@@ -281,7 +289,9 @@ async function runScenarioOnApp({ browser, appUrl, durationSeconds }) {
       try {
         const vp = page.viewportSize ? page.viewportSize() : null;
         if (vp && vp.width && vp.height) {
-          await page.mouse.click(Math.floor(vp.width / 2), Math.floor(vp.height / 2), { button: 'left' }).catch(() => {});
+          await page.mouse
+            .click(Math.floor(vp.width / 2), Math.floor(vp.height / 2), { button: 'left' })
+            .catch(() => {});
         } else {
           await page.evaluate(() => document.body && document.body.click());
         }
@@ -290,7 +300,9 @@ async function runScenarioOnApp({ browser, appUrl, durationSeconds }) {
       try {
         await page.evaluate(() => {
           try {
-            const sel = document.querySelector('button[aria-label="Play"], button.play, .play-btn, .player-play, [data-testid="play"]');
+            const sel = document.querySelector(
+              'button[aria-label="Play"], button.play, .play-btn, .player-play, [data-testid="play"]'
+            );
             if (sel) {
               sel.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
               sel.click();
@@ -318,7 +330,10 @@ async function runScenarioOnApp({ browser, appUrl, durationSeconds }) {
           window.__playback_done = false;
           try {
             const audio = document.querySelector('audio');
-            if (audio) audio.addEventListener('ended', () => { window.__playback_done = true; });
+            if (audio)
+              audio.addEventListener('ended', () => {
+                window.__playback_done = true;
+              });
           } catch (e) {}
           try {
             // @ts-ignore
@@ -327,7 +342,11 @@ async function runScenarioOnApp({ browser, appUrl, durationSeconds }) {
                 // @ts-ignore
                 const hw = window.Howler._howls[0];
                 if (hw && typeof hw.on === 'function') {
-                  try { hw.on('end', () => { window.__playback_done = true; }); } catch (e) {}
+                  try {
+                    hw.on('end', () => {
+                      window.__playback_done = true;
+                    });
+                  } catch (e) {}
                 }
               } catch (e) {}
             }
@@ -348,13 +367,17 @@ async function runScenarioOnApp({ browser, appUrl, durationSeconds }) {
           if (hw && hw._sounds && hw._sounds.length) {
             const sound = hw._sounds[0];
             const node = sound && sound._node;
-            const duration = typeof hw.duration === 'function' ? hw.duration() : Number(hw._duration || 0);
-            const currentTime = node && typeof node.currentTime === 'number' ? node.currentTime : Number(sound?._seek || 0);
+            const duration =
+              typeof hw.duration === 'function' ? hw.duration() : Number(hw._duration || 0);
+            const currentTime =
+              node && typeof node.currentTime === 'number'
+                ? node.currentTime
+                : Number(sound?._seek || 0);
             return {
               currentTime,
               duration,
-                    paused: node ? Boolean(node.paused) : Boolean(hw._paused),
-                    ended: node ? Boolean(node.ended) : Boolean(hw._ended),
+              paused: node ? Boolean(node.paused) : Boolean(hw._paused),
+              ended: node ? Boolean(node.ended) : Boolean(hw._ended),
             };
           }
         }
@@ -395,8 +418,13 @@ async function runScenarioOnApp({ browser, appUrl, durationSeconds }) {
   const scenarioSeconds = durationSeconds > 0 ? durationSeconds : initialState.duration || 0;
   if (scenarioSeconds > 0) {
     const totalSeconds = scenarioSeconds * 2;
-    const modeLabel = durationSeconds > 0 ? `${durationSeconds}s measurement window` : `until end (~${formatSeconds(scenarioSeconds)})`;
-    console.log(`  Estimated total comparison time: ~${formatSeconds(totalSeconds)} + startup (${modeLabel}, 2 runs)`);
+    const modeLabel =
+      durationSeconds > 0
+        ? `${durationSeconds}s measurement window`
+        : `until end (~${formatSeconds(scenarioSeconds)})`;
+    console.log(
+      `  Estimated total comparison time: ~${formatSeconds(totalSeconds)} + startup (${modeLabel}, 2 runs)`
+    );
   }
 
   // Inject light instrumentation into the page: periodic Howler.ctx and audio snapshots
@@ -416,7 +444,8 @@ async function runScenarioOnApp({ browser, appUrl, durationSeconds }) {
               // @ts-ignore
               if (window.__musie_debug && window.__musie_debug.mediaNode) {
                 const node = window.__musie_debug.mediaNode;
-                currentTime = node && typeof node.currentTime === 'number' ? node.currentTime : null;
+                currentTime =
+                  node && typeof node.currentTime === 'number' ? node.currentTime : null;
                 paused = node ? node.paused : null;
                 try {
                   readyState = node.readyState;
@@ -449,7 +478,10 @@ async function runScenarioOnApp({ browser, appUrl, durationSeconds }) {
                 if (hw && hw._sounds && hw._sounds.length) {
                   const sound = hw._sounds[0];
                   const node = sound && sound._node;
-                  currentTime = node && typeof node.currentTime === 'number' ? node.currentTime : Number(sound?._seek || 0);
+                  currentTime =
+                    node && typeof node.currentTime === 'number'
+                      ? node.currentTime
+                      : Number(sound?._seek || 0);
                   paused = Boolean(hw._paused);
                   try {
                     if (node) {
@@ -460,18 +492,22 @@ async function runScenarioOnApp({ browser, appUrl, durationSeconds }) {
                         const start = node.buffered.start(0);
                         const end = node.buffered.end(node.buffered.length - 1);
                         buffered = { start, end };
-                                  // Temporarily mute to bypass autoplay restrictions in headless environments
-                                  try { audio.muted = true; } catch (e) {}
-                                  audio.play().catch(() => {});
-                                  // if it starts, unmute after a short delay
-                                  const unmuteWatcher = setInterval(() => {
-                                    try {
-                                      if (audio.currentTime && audio.currentTime > 0 && !audio.paused) {
-                                        try { audio.muted = false; } catch (e) {}
-                                        clearInterval(unmuteWatcher);
-                                      }
-                                    } catch (e) {}
-                                  }, 100);
+                        // Temporarily mute to bypass autoplay restrictions in headless environments
+                        try {
+                          audio.muted = true;
+                        } catch (e) {}
+                        audio.play().catch(() => {});
+                        // if it starts, unmute after a short delay
+                        const unmuteWatcher = setInterval(() => {
+                          try {
+                            if (audio.currentTime && audio.currentTime > 0 && !audio.paused) {
+                              try {
+                                audio.muted = false;
+                              } catch (e) {}
+                              clearInterval(unmuteWatcher);
+                            }
+                          } catch (e) {}
+                        }, 100);
                       }
                     }
                   } catch (e) {}
@@ -501,10 +537,21 @@ async function runScenarioOnApp({ browser, appUrl, durationSeconds }) {
               }
             } catch (e) {}
 
-            push('snapshot', { ctxState, currentTime, paused, readyState, networkState, src, buffered, bufferedGap, perf: performance.now() });
+            push('snapshot', {
+              ctxState,
+              currentTime,
+              paused,
+              readyState,
+              networkState,
+              src,
+              buffered,
+              bufferedGap,
+              perf: performance.now(),
+            });
             // keep instrumentation bounded
             // @ts-ignore
-            if (window.__playback_instrumentation.length > 3000) window.__playback_instrumentation.splice(0, 1000);
+            if (window.__playback_instrumentation.length > 3000)
+              window.__playback_instrumentation.splice(0, 1000);
           } catch (e) {}
         }, 1000);
       } catch (e) {}
@@ -528,8 +575,12 @@ async function runScenarioOnApp({ browser, appUrl, durationSeconds }) {
             if (hw && hw._sounds && hw._sounds.length) {
               const sound = hw._sounds[0];
               const node = sound && sound._node;
-              const duration = typeof hw.duration === 'function' ? hw.duration() : Number(hw._duration || 0);
-              const currentTime = node && typeof node.currentTime === 'number' ? node.currentTime : Number(sound?._seek || 0);
+              const duration =
+                typeof hw.duration === 'function' ? hw.duration() : Number(hw._duration || 0);
+              const currentTime =
+                node && typeof node.currentTime === 'number'
+                  ? node.currentTime
+                  : Number(sound?._seek || 0);
               return {
                 currentTime,
                 duration,
@@ -558,12 +609,19 @@ async function runScenarioOnApp({ browser, appUrl, durationSeconds }) {
 
       while (performance.now() < endAt) {
         const state = readState();
-        samples.push({ t: performance.now(), currentTime: state.currentTime, paused: state.paused, ended: state.ended, duration: state.duration });
+        samples.push({
+          t: performance.now(),
+          currentTime: state.currentTime,
+          paused: state.paused,
+          ended: state.ended,
+          duration: state.duration,
+        });
         // Break when either the page signalled playback finished, or when the
         // duration is known and currentTime reached the end.
         if (
           observeUntilEnd &&
-          (typeof window.__playback_done !== 'undefined' && window.__playback_done === true || (state.duration > 0 && state.currentTime >= state.duration - 0.1))
+          ((typeof window.__playback_done !== 'undefined' && window.__playback_done === true) ||
+            (state.duration > 0 && state.currentTime >= state.duration - 0.1))
         )
           break;
         await new Promise((r) => setTimeout(r, sampleMs));
@@ -577,12 +635,22 @@ async function runScenarioOnApp({ browser, appUrl, durationSeconds }) {
       }
 
       const maxGap = deltas.reduce((m, d) => Math.max(m, Math.abs(d.dtWall - d.dtTime)), 0);
-      const stalls = deltas.filter((d) => d.dtTime < d.dtWall * 0.5 && Math.abs(d.dtWall - d.dtTime) > allowedDrift);
+      const stalls = deltas.filter(
+        (d) => d.dtTime < d.dtWall * 0.5 && Math.abs(d.dtWall - d.dtTime) > allowedDrift
+      );
 
       // try to attach instrumentation snapshot if present
       // @ts-ignore
-      const instr = (window.__playback_instrumentation && window.__playback_instrumentation.slice(-50)) || [];
-      return { samples: samples.length, samplesArray: samples, deltas: deltas.length, maxGap, stalls: stalls.length, instrumentation: instr };
+      const instr =
+        (window.__playback_instrumentation && window.__playback_instrumentation.slice(-50)) || [];
+      return {
+        samples: samples.length,
+        samplesArray: samples,
+        deltas: deltas.length,
+        maxGap,
+        stalls: stalls.length,
+        instrumentation: instr,
+      };
     },
     { durationSeconds }
   );
@@ -594,7 +662,9 @@ async function runScenarioOnApp({ browser, appUrl, durationSeconds }) {
 async function main() {
   const { audioRel, durationSeconds, appUrl: providedAppUrl } = parseArgs(process.argv.slice(2));
   if (!audioRel) {
-    console.error('Usage: node playback-app-compare.js <path-to-audio-file> [durationSeconds|--until-end] [appUrl]');
+    console.error(
+      'Usage: node playback-app-compare.js <path-to-audio-file> [durationSeconds|--until-end] [appUrl]'
+    );
     process.exit(1);
   }
 
@@ -657,28 +727,33 @@ async function main() {
           detached: process.platform !== 'win32',
         });
       } else {
-      const candidates = process.platform === 'win32' ? ['npm.cmd', 'npx.cmd', 'pnpm.cmd', 'yarn.cmd'] : ['npm', 'npx', 'pnpm', 'yarn'];
-      let found = null;
-      for (const c of candidates) {
-        const p = findInPath(c);
-        if (p) {
-          found = p;
-          break;
+        const candidates =
+          process.platform === 'win32'
+            ? ['npm.cmd', 'npx.cmd', 'pnpm.cmd', 'yarn.cmd']
+            : ['npm', 'npx', 'pnpm', 'yarn'];
+        let found = null;
+        for (const c of candidates) {
+          const p = findInPath(c);
+          if (p) {
+            found = p;
+            break;
+          }
         }
-      }
 
-      if (!found) {
-        console.error('Could not find a way to run the dev server (vite/npm/npx/pnpm/yarn missing in PATH).');
-        audioServer.close();
-        process.exit(4);
-      }
+        if (!found) {
+          console.error(
+            'Could not find a way to run the dev server (vite/npm/npx/pnpm/yarn missing in PATH).'
+          );
+          audioServer.close();
+          process.exit(4);
+        }
 
-      dev = spawn(found, ['run', 'dev'], {
-        cwd: frontendDir,
-        shell: false,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        detached: process.platform !== 'win32',
-      });
+        dev = spawn(found, ['run', 'dev'], {
+          cwd: frontendDir,
+          shell: false,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          detached: process.platform !== 'win32',
+        });
       }
     }
 
@@ -719,14 +794,19 @@ async function main() {
   }
   const audioUrl = encodeURIComponent('http://localhost:8001/test-audio');
 
-  const browser = await chromium.launch({ headless: process.env.PWDEBUG ? false : true, args: ['--autoplay-policy=no-user-gesture-required'] });
+  const browser = await chromium.launch({
+    headless: process.env.PWDEBUG ? false : true,
+    args: ['--autoplay-policy=no-user-gesture-required'],
+  });
 
   console.log('\n1) Running app WITHOUT visualizer (noviz param)...');
   const urlNoViz = `${base}/?audioUrl=${audioUrl}&noviz=1`;
   const noViz = await runScenarioOnApp({ browser, appUrl: urlNoViz, durationSeconds });
   console.log('  result:', noViz.result);
   if (noViz.logs && noViz.logs.length) {
-    const interesting = noViz.logs.filter(l => /\[audio-event\]|\[audio-watchdog\]/i.test(l.text)).slice(-20);
+    const interesting = noViz.logs
+      .filter((l) => /\[audio-event\]|\[audio-watchdog\]/i.test(l.text))
+      .slice(-20);
     if (interesting.length) {
       console.log('  Recent page events:');
       for (const l of interesting) console.log('   ', l.text);
@@ -738,7 +818,9 @@ async function main() {
   const withViz = await runScenarioOnApp({ browser, appUrl: urlWithViz, durationSeconds });
   console.log('  result:', withViz.result);
   if (withViz.logs && withViz.logs.length) {
-    const interesting = withViz.logs.filter(l => /\[audio-event\]|\[audio-watchdog\]/i.test(l.text)).slice(-20);
+    const interesting = withViz.logs
+      .filter((l) => /\[audio-event\]|\[audio-watchdog\]/i.test(l.text))
+      .slice(-20);
     if (interesting.length) {
       console.log('  Recent page events:');
       for (const l of interesting) console.log('   ', l.text);
@@ -747,7 +829,12 @@ async function main() {
 
   console.log('\nComparison:');
   console.log('  stalls w/o viz:', noViz.result.stalls, 'w/ viz:', withViz.result.stalls);
-  console.log('  maxGap w/o viz:', noViz.result.maxGap.toFixed(3), 'w/ viz:', withViz.result.maxGap.toFixed(3));
+  console.log(
+    '  maxGap w/o viz:',
+    noViz.result.maxGap.toFixed(3),
+    'w/ viz:',
+    withViz.result.maxGap.toFixed(3)
+  );
 
   // Persist logs to logs/playback-<timestamp>-(noviz|viz).json
   try {
@@ -757,12 +844,20 @@ async function main() {
     const meta = { audioPath: audioPath, appUrl: base, timestamp: ts };
     const novizFile = path.join(logsDir, `playback-${ts}-noviz.json`);
     const vizFile = path.join(logsDir, `playback-${ts}-viz.json`);
-    fs.writeFileSync(novizFile, JSON.stringify({ meta, result: noViz.result, logs: noViz.logs }, null, 2));
-    fs.writeFileSync(vizFile, JSON.stringify({ meta, result: withViz.result, logs: withViz.logs }, null, 2));
+    fs.writeFileSync(
+      novizFile,
+      JSON.stringify({ meta, result: noViz.result, logs: noViz.logs }, null, 2)
+    );
+    fs.writeFileSync(
+      vizFile,
+      JSON.stringify({ meta, result: withViz.result, logs: withViz.logs }, null, 2)
+    );
     console.log('  Saved logs to', novizFile, 'and', vizFile);
     // Prune older logs: keep only the last 3 runs (both -noviz and -viz per timestamp)
     try {
-      const files = fs.readdirSync(logsDir).filter(f => f.startsWith('playback-') && f.endsWith('.json'));
+      const files = fs
+        .readdirSync(logsDir)
+        .filter((f) => f.startsWith('playback-') && f.endsWith('.json'));
       // Group files by their timestamp segment between 'playback-' and '-viz/.json'
       const groups = {};
       for (const f of files) {
@@ -776,7 +871,9 @@ async function main() {
         const toRemoveTs = allTs.slice(0, allTs.length - keepRuns);
         for (const ts of toRemoveTs) {
           for (const f of groups[ts]) {
-            try { fs.unlinkSync(path.join(logsDir, f)); } catch (e) {}
+            try {
+              fs.unlinkSync(path.join(logsDir, f));
+            } catch (e) {}
           }
         }
       }
