@@ -4,7 +4,11 @@ export type ErrorContext =
   | 'cover-optimization'
   | 'external-audio-load'
   | 'library-import'
+  | 'library-migration'
+  | 'library-page'
+  | 'library-update'
   | 'persistent-storage-request'
+  | 'storage-health-inspection'
   | 'player-state-persist'
   | 'lyrics-cache-read'
   | 'lyrics-cache-write'
@@ -14,7 +18,9 @@ export type ErrorContext =
   | 'audio-element-error'
   | 'audio-graph-setup'
   | 'playback-load'
-  | 'playback-start';
+  | 'playback-start'
+  | 'media-session-action-registration'
+  | 'media-session-metadata-update';
 
 export interface ClientErrorEvent {
   category: ErrorCategory;

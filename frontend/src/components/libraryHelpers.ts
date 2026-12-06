@@ -10,7 +10,8 @@ export const filterLibraryTracksByMode = (
   activeTab: 'library' | 'favorites' | 'playlist'
 ) => {
   if (activeTab === 'favorites' || showFavoritesOnly) {
-    return tracks.filter((track) => favoriteTrackIds.includes(track.id));
+    const favoriteTrackIdSet = new Set(favoriteTrackIds);
+    return tracks.filter((track) => favoriteTrackIdSet.has(track.id));
   }
 
   return tracks;
@@ -49,14 +50,19 @@ export const sortLibraryTracks = <T extends Track>(
       });
     }
 
+    const originalIndexById = new Map<string, number>();
+    tracks.forEach((track, index) => {
+      if (!originalIndexById.has(track.id)) originalIndexById.set(track.id, index);
+    });
+
     return sortedTracks.sort((left, right) => {
       const leftAddedAt = left.addedAt ?? 0;
       const rightAddedAt = right.addedAt ?? 0;
 
       if (leftAddedAt !== rightAddedAt) return rightAddedAt - leftAddedAt;
 
-      const leftIndex = tracks.findIndex((track) => track.id === left.id);
-      const rightIndex = tracks.findIndex((track) => track.id === right.id);
+      const leftIndex = originalIndexById.get(left.id) ?? -1;
+      const rightIndex = originalIndexById.get(right.id) ?? -1;
       return rightIndex - leftIndex;
     });
   }

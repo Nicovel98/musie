@@ -5,6 +5,9 @@ import { VitePWA } from 'vite-plugin-pwa';
 export default defineConfig({
   // 1. DEFINIR LA BASE (Crucial para GitHub Pages)
   base: '/musie/',
+  build: {
+    chunkSizeWarningLimit: 600,
+  },
 
   plugins: [
     react(),

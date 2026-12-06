@@ -18,18 +18,24 @@ import {
   type PlaybackContext,
   type RepeatMode,
   type PersistedPlayerState,
+  MAX_CACHED_LIBRARY_TRACKS,
   PERSISTED_STATE_VERSION,
   createPersistedPlayerState,
   migratePersistedPlayerState,
   mergePersistedPlayerState,
+  markLibraryCatalogCompacted,
+  markLibraryCatalogUncompacted,
   normalizePlaylist,
   normalizeTrackIds,
   playerStorage,
 } from './playerPersistence';
 import { cleanupAudioResources, createPlaybackActions } from './playerPlayback';
+import { libraryDatabase, type TrackMetadataUpdate } from './libraryDatabase';
+import { reportClientError, type ErrorContext } from '../services/errorReporter';
 
 export interface PlayerState {
   libraryTracks: Track[];
+  libraryTrackIds: string[];
   playlistTracks: Track[];
   favoriteTrackIds: string[];
   currentTrack: Track | null;
@@ -80,8 +86,8 @@ export interface PlayerState {
   toggleTrackFavorite: (trackId: string) => void;
   clearFavorites: () => void;
   setTrack: (track: Track, context?: PlaybackContext) => void;
-  playPreviousTrack: () => void;
-  playNextTrack: () => void;
+  playPreviousTrack: () => Promise<void>;
+  playNextTrack: () => Promise<void>;
   toggleShuffle: () => void;
   cycleRepeatMode: () => void;
   createAlbum: (album: Omit<AlbumCollection, 'id' | 'createdAt'>) => void;
@@ -95,9 +101,9 @@ export interface PlayerState {
   deletePlaylist: (playlistId: string) => void;
   restorePlaylist: (playlist: PlaylistCollection) => void;
   duplicatePlaylist: (playlistId: string) => void;
-  loadPlaylist: (playlistId: string) => void;
-  appendPlaylistToQueue: (playlistId: string) => void;
-  addPlaylistNext: (playlistId: string) => void;
+  loadPlaylist: (playlistId: string) => Promise<void>;
+  appendPlaylistToQueue: (playlistId: string) => Promise<void>;
+  addPlaylistNext: (playlistId: string) => Promise<void>;
   removeUnavailableFromPlaylist: (playlistId: string) => void;
   movePlaylistCollectionTrack: (
     playlistId: string,
@@ -147,11 +153,110 @@ const mapWithConcurrency = async <T, R>(
   return results;
 };
 
+const stripTrackFile = (track: Track): Omit<Track, 'fileData'> => {
+  const metadata = { ...track };
+  delete metadata.fileData;
+  return metadata;
+};
+
+const reportLibraryDatabaseError = (error: unknown, context: ErrorContext = 'library-update') => {
+  reportClientError('persistence', context, error);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('musie-storage-error'));
+  }
+};
+
+const persistLibraryDatabaseWrite = (
+  write: () => Promise<void>,
+  context: ErrorContext = 'library-update'
+) => {
+  if (!libraryDatabase.isSupported()) return;
+  void write().catch((error: unknown) => reportLibraryDatabaseError(error, context));
+};
+
+const resolveTracksByIds = (
+  trackIds: string[],
+  cachedTracks: Track[]
+): Track[] | Promise<Track[]> => {
+  const tracksById = new Map(cachedTracks.map((track) => [track.id, track]));
+  const missingTrackIds = trackIds.filter((trackId) => !tracksById.has(trackId));
+
+  const orderedTracks = () =>
+    trackIds
+      .map((trackId) => tracksById.get(trackId))
+      .filter((track): track is Track => Boolean(track));
+
+  if (missingTrackIds.length === 0) return orderedTracks();
+  if (!libraryDatabase.isSupported()) {
+    reportLibraryDatabaseError(
+      new Error('IndexedDB is unavailable for tracks outside the in-memory library page.'),
+      'library-page'
+    );
+    return orderedTracks();
+  }
+
+  return libraryDatabase
+    .getTracksByIds(missingTrackIds)
+    .then((tracks) => {
+      tracks.forEach((track) => tracksById.set(track.id, track));
+      return orderedTracks();
+    })
+    .catch((error: unknown) => {
+      reportLibraryDatabaseError(error, 'library-page');
+      return orderedTracks();
+    });
+};
+
+const applyResolvedTracks = (
+  tracks: Track[] | Promise<Track[]>,
+  apply: (resolvedTracks: Track[]) => void
+): Promise<void> => {
+  if (Array.isArray(tracks)) {
+    apply(tracks);
+    return Promise.resolve();
+  }
+  return tracks.then(apply);
+};
+
+const pendingTrackMetadataUpdates = new Map<string, TrackMetadataUpdate['metadata']>();
+let trackMetadataFlushTimer: ReturnType<typeof setTimeout> | null = null;
+
+const flushTrackMetadataUpdates = () => {
+  if (trackMetadataFlushTimer) {
+    clearTimeout(trackMetadataFlushTimer);
+    trackMetadataFlushTimer = null;
+  }
+  if (pendingTrackMetadataUpdates.size === 0) return;
+  if (!libraryDatabase.isSupported()) {
+    pendingTrackMetadataUpdates.clear();
+    return;
+  }
+
+  const updates = Array.from(pendingTrackMetadataUpdates, ([trackId, metadata]) => ({
+    trackId,
+    metadata,
+  }));
+  pendingTrackMetadataUpdates.clear();
+  persistLibraryDatabaseWrite(() => libraryDatabase.updateTrackMetadataBatch(updates));
+};
+
+const scheduleTrackMetadataUpdate = (
+  trackId: string,
+  metadata: TrackMetadataUpdate['metadata']
+) => {
+  if (!libraryDatabase.isSupported()) return;
+  const previous = pendingTrackMetadataUpdates.get(trackId);
+  pendingTrackMetadataUpdates.set(trackId, { ...previous, ...metadata });
+  if (trackMetadataFlushTimer) return;
+  trackMetadataFlushTimer = setTimeout(flushTrackMetadataUpdates, 100);
+};
+
 export const usePlayerStore = create<PlayerState>()(
   persist<PlayerState, [], [], PersistedPlayerState>(
     (set, get) => ({
       ...createPlaybackActions(set, get),
       libraryTracks: [],
+      libraryTrackIds: [],
       playlistTracks: [],
       favoriteTrackIds: [],
       currentTrack: null,
@@ -205,7 +310,77 @@ export const usePlayerStore = create<PlayerState>()(
             source: 'local' as const,
           };
         });
-        set((state) => ({ libraryTracks: [...state.libraryTracks, ...newTracks] }));
+        let audioStoredInDatabase = false;
+        let fallbackDatabaseTracks: Track[] | null = null;
+        if (libraryDatabase.isSupported()) {
+          try {
+            await libraryDatabase.putTracksAndAudioBatch(newTracks);
+            audioStoredInDatabase = true;
+          } catch (error) {
+            reportLibraryDatabaseError(error, 'library-import');
+            try {
+              fallbackDatabaseTracks = await libraryDatabase.getAllTracks();
+            } catch (readError) {
+              reportLibraryDatabaseError(readError, 'library-page');
+              throw new Error(
+                'Could not recover the library metadata after an IndexedDB write failed.',
+                {
+                  cause: readError,
+                }
+              );
+            }
+          }
+        }
+        const tracksForStore = audioStoredInDatabase ? newTracks.map(stripTrackFile) : newTracks;
+        const catalogIsCompacted = audioStoredInDatabase;
+        if (catalogIsCompacted) markLibraryCatalogCompacted();
+        if (!audioStoredInDatabase) {
+          const currentState = get();
+          const currentTrackIds =
+            currentState.libraryTrackIds.length >= currentState.libraryTracks.length
+              ? currentState.libraryTrackIds
+              : currentState.libraryTracks.map((track) => track.id);
+          const hasCompactLibrary =
+            currentState.libraryTrackIds.length > currentState.libraryTracks.length;
+          if (hasCompactLibrary && !fallbackDatabaseTracks) {
+            throw new Error('The compacted library is unavailable for a safe import fallback.');
+          }
+          if (fallbackDatabaseTracks) {
+            const recoveredTrackIds = new Set([
+              ...fallbackDatabaseTracks.map((track) => track.id),
+              ...currentState.libraryTracks.map((track) => track.id),
+            ]);
+            if (currentTrackIds.some((trackId) => !recoveredTrackIds.has(trackId))) {
+              throw new Error('The full library metadata could not be recovered from IndexedDB.');
+            }
+            markLibraryCatalogUncompacted();
+          }
+        }
+        set((state) => {
+          const currentTrackIds =
+            state.libraryTrackIds.length >= state.libraryTracks.length
+              ? state.libraryTrackIds
+              : state.libraryTracks.map((track) => track.id);
+          const importedTrackIds = tracksForStore.map((track) => track.id);
+          const libraryTrackIds = Array.from(new Set([...currentTrackIds, ...importedTrackIds]));
+          const libraryTrackMap = fallbackDatabaseTracks
+            ? new Map(
+                [...fallbackDatabaseTracks, ...state.libraryTracks, ...newTracks].map((track) => [
+                  track.id,
+                  track,
+                ])
+              )
+            : null;
+
+          return {
+            libraryTracks: libraryTrackMap
+              ? Array.from(libraryTrackMap.values())
+              : catalogIsCompacted
+                ? [...state.libraryTracks, ...tracksForStore].slice(-MAX_CACHED_LIBRARY_TRACKS)
+                : [...state.libraryTracks, ...tracksForStore],
+            libraryTrackIds,
+          };
+        });
       },
 
       optimizeStoredCovers: async () => {
@@ -246,9 +421,13 @@ export const usePlayerStore = create<PlayerState>()(
             : state.currentTrack,
           lastTrack: state.lastTrack ? updateCovers([state.lastTrack])[0] : state.lastTrack,
         }));
+        optimizedTracks.forEach(({ id, coverUrl }) => {
+          if (optimizedById.has(id)) scheduleTrackMetadataUpdate(id, { coverUrl });
+        });
       },
 
       updateTrackMetadata: (trackId, metadata) => {
+        scheduleTrackMetadataUpdate(trackId, metadata);
         set((state) => {
           const updateTracks = (tracks: Track[]) =>
             tracks.map((track) => (track.id === trackId ? { ...track, ...metadata } : track));
@@ -269,9 +448,11 @@ export const usePlayerStore = create<PlayerState>()(
       },
 
       clearLibrary: () => {
-        const { libraryTracks, playlistTracks, currentTrack } = get();
+        const { libraryTracks, libraryTrackIds, playlistTracks, currentTrack } = get();
+        persistLibraryDatabaseWrite(() => libraryDatabase.clearLibraryTracks());
         const currentTrackInLibrary = currentTrack
-          ? libraryTracks.some((track) => track.id === currentTrack.id)
+          ? libraryTrackIds.includes(currentTrack.id) ||
+            libraryTracks.some((track) => track.id === currentTrack.id)
           : false;
         const currentTrackInPlaylist = currentTrack
           ? playlistTracks.some((track) => track.id === currentTrack.id)
@@ -284,6 +465,7 @@ export const usePlayerStore = create<PlayerState>()(
 
         set((state) => ({
           libraryTracks: [],
+          libraryTrackIds: [],
           albums: [],
           favoriteTrackIds: state.favoriteTrackIds.filter((favoriteTrackId) =>
             state.playlistTracks.some((track) => track.id === favoriteTrackId)
@@ -309,12 +491,13 @@ export const usePlayerStore = create<PlayerState>()(
       },
 
       clearPlaylist: () => {
-        const { currentTrack, playlistTracks, libraryTracks } = get();
+        const { currentTrack, playlistTracks, libraryTracks, libraryTrackIds } = get();
         const currentTrackInPlaylist = currentTrack
           ? playlistTracks.some((track) => track.id === currentTrack.id)
           : false;
         const currentTrackInLibrary = currentTrack
-          ? libraryTracks.some((track) => track.id === currentTrack.id)
+          ? libraryTrackIds.includes(currentTrack.id) ||
+            libraryTracks.some((track) => track.id === currentTrack.id)
           : false;
         const shouldStopPlayback = currentTrackInPlaylist && !currentTrackInLibrary;
 
@@ -477,227 +660,273 @@ export const usePlayerStore = create<PlayerState>()(
       },
 
       createAlbum: (album) => {
-        set((state) => ({
-          albums: [...state.albums, { ...album, id: crypto.randomUUID(), createdAt: Date.now() }],
-        }));
+        const createdAlbum = { ...album, id: crypto.randomUUID(), createdAt: Date.now() };
+        set((state) => ({ albums: [...state.albums, createdAlbum] }));
+        persistLibraryDatabaseWrite(() =>
+          libraryDatabase.putCollection({ type: 'album', value: createdAlbum })
+        );
       },
 
       updateAlbum: (albumId, album) => {
+        const currentAlbum = get().albums.find((item) => item.id === albumId);
+        if (!currentAlbum) return;
+        const updatedAlbum = { ...currentAlbum, ...album };
         set((state) => ({
-          albums: state.albums.map((item) => (item.id === albumId ? { ...item, ...album } : item)),
+          albums: state.albums.map((item) => (item.id === albumId ? updatedAlbum : item)),
         }));
+        persistLibraryDatabaseWrite(() =>
+          libraryDatabase.putCollection({ type: 'album', value: updatedAlbum })
+        );
       },
 
       deleteAlbum: (albumId) => {
+        if (!get().albums.some((album) => album.id === albumId)) return;
         set((state) => ({ albums: state.albums.filter((album) => album.id !== albumId) }));
+        persistLibraryDatabaseWrite(() => libraryDatabase.deleteCollection('album', albumId));
       },
 
       createPlaylist: (playlist) => {
         const now = Date.now();
-        set((state) => ({
-          playlists: [
-            ...state.playlists,
-            {
-              ...playlist,
-              trackIds: normalizeTrackIds(playlist.trackIds),
-              id: crypto.randomUUID(),
-              createdAt: now,
-              updatedAt: now,
-            },
-          ],
-        }));
+        const createdPlaylist = {
+          ...playlist,
+          trackIds: normalizeTrackIds(playlist.trackIds),
+          id: crypto.randomUUID(),
+          createdAt: now,
+          updatedAt: now,
+        };
+        set((state) => ({ playlists: [...state.playlists, createdPlaylist] }));
+        persistLibraryDatabaseWrite(() =>
+          libraryDatabase.putCollection({ type: 'playlist', value: createdPlaylist })
+        );
       },
 
       updatePlaylist: (playlistId, playlist) => {
+        const currentPlaylist = get().playlists.find((item) => item.id === playlistId);
+        if (!currentPlaylist) return;
+        const updatedPlaylist = {
+          ...currentPlaylist,
+          ...playlist,
+          ...(playlist.trackIds ? { trackIds: normalizeTrackIds(playlist.trackIds) } : {}),
+          updatedAt: Date.now(),
+        };
         set((state) => ({
           playlists: state.playlists.map((item) =>
-            item.id === playlistId
-              ? {
-                  ...item,
-                  ...playlist,
-                  ...(playlist.trackIds ? { trackIds: normalizeTrackIds(playlist.trackIds) } : {}),
-                  updatedAt: Date.now(),
-                }
-              : item
+            item.id === playlistId ? updatedPlaylist : item
           ),
         }));
+        persistLibraryDatabaseWrite(() =>
+          libraryDatabase.putCollection({ type: 'playlist', value: updatedPlaylist })
+        );
       },
 
       deletePlaylist: (playlistId) => {
+        if (!get().playlists.some((playlist) => playlist.id === playlistId)) return;
         set((state) => ({
           playlists: state.playlists.filter((playlist) => playlist.id !== playlistId),
         }));
+        persistLibraryDatabaseWrite(() => libraryDatabase.deleteCollection('playlist', playlistId));
       },
 
       restorePlaylist: (playlist) => {
-        set((state) => {
-          if (state.playlists.some((item) => item.id === playlist.id)) return state;
-          return { playlists: [...state.playlists, normalizePlaylist(playlist)] };
-        });
+        if (get().playlists.some((item) => item.id === playlist.id)) return;
+        const restoredPlaylist = normalizePlaylist(playlist);
+        set((state) => ({ playlists: [...state.playlists, restoredPlaylist] }));
+        persistLibraryDatabaseWrite(() =>
+          libraryDatabase.putCollection({ type: 'playlist', value: restoredPlaylist })
+        );
       },
 
       duplicatePlaylist: (playlistId) => {
-        set((state) => {
-          const playlist = state.playlists.find((item) => item.id === playlistId);
-          if (!playlist) return state;
+        const state = get();
+        const playlist = state.playlists.find((item) => item.id === playlistId);
+        if (!playlist) return;
 
-          const now = Date.now();
-          const baseName = `${playlist.name} (copia)`;
-          const existingNames = new Set(state.playlists.map((item) => item.name));
-          let name = baseName;
-          let copyNumber = 2;
-          while (existingNames.has(name)) {
-            name = `${baseName} ${copyNumber}`;
-            copyNumber += 1;
-          }
-
-          return {
-            playlists: [
-              ...state.playlists,
-              {
-                ...playlist,
-                id: crypto.randomUUID(),
-                name,
-                createdAt: now,
-                updatedAt: now,
-                trackIds: [...playlist.trackIds],
-              },
-            ],
-          };
-        });
+        const now = Date.now();
+        const baseName = `${playlist.name} (copia)`;
+        const existingNames = new Set(state.playlists.map((item) => item.name));
+        let name = baseName;
+        let copyNumber = 2;
+        while (existingNames.has(name)) {
+          name = `${baseName} ${copyNumber}`;
+          copyNumber += 1;
+        }
+        const duplicate = {
+          ...playlist,
+          id: crypto.randomUUID(),
+          name,
+          createdAt: now,
+          updatedAt: now,
+          trackIds: [...playlist.trackIds],
+        };
+        set((currentState) => ({ playlists: [...currentState.playlists, duplicate] }));
+        persistLibraryDatabaseWrite(() =>
+          libraryDatabase.putCollection({ type: 'playlist', value: duplicate })
+        );
       },
 
       loadPlaylist: (playlistId) => {
         const { playlists, libraryTracks, playlistTracks } = get();
         const playlist = playlists.find((item) => item.id === playlistId);
-        if (!playlist) return;
+        if (!playlist) return Promise.resolve();
 
-        const availableTracks = new Map(
-          [...libraryTracks, ...playlistTracks].map((track) => [track.id, track])
+        return applyResolvedTracks(
+          resolveTracksByIds(playlist.trackIds, [...libraryTracks, ...playlistTracks]),
+          (tracks) => {
+            const latestPlaylist = get().playlists.find((item) => item.id === playlistId);
+            if (!latestPlaylist || latestPlaylist.updatedAt !== playlist.updatedAt) return;
+            const currentTrack = get().currentTrack;
+            set({
+              playlistTracks: tracks,
+              playbackContext: 'playlist',
+              playbackIndex: currentTrack
+                ? tracks.findIndex((track) => track.id === currentTrack.id)
+                : null,
+              shuffleHistoryIds: [],
+            });
+          }
         );
-        const tracks = playlist.trackIds
-          .map((trackId) => availableTracks.get(trackId))
-          .filter((track): track is Track => Boolean(track));
-
-        set({
-          playlistTracks: tracks,
-          playbackContext: 'playlist',
-          playbackIndex: get().currentTrack
-            ? tracks.findIndex((track) => track.id === get().currentTrack?.id)
-            : null,
-          shuffleHistoryIds: [],
-        });
       },
 
       appendPlaylistToQueue: (playlistId) => {
-        const { playlists, libraryTracks, playlistTracks, currentTrack, playbackContext } = get();
+        const { playlists, libraryTracks, playlistTracks, currentTrack } = get();
         const playlist = playlists.find((item) => item.id === playlistId);
-        if (!playlist) return;
+        if (!playlist) return Promise.resolve();
 
-        const availableTracks = new Map(
-          [...libraryTracks, ...playlistTracks].map((track) => [track.id, track])
+        return applyResolvedTracks(
+          resolveTracksByIds(playlist.trackIds, [
+            ...libraryTracks,
+            ...playlistTracks,
+            ...(currentTrack ? [currentTrack] : []),
+          ]),
+          (playlistTracksToAdd) => {
+            const state = get();
+            const latestPlaylist = state.playlists.find((item) => item.id === playlistId);
+            if (!latestPlaylist || latestPlaylist.updatedAt !== playlist.updatedAt) return;
+            const currentTrack = state.currentTrack;
+            const existingIds = new Set(state.playlistTracks.map((track) => track.id));
+            const currentTrackNeedsQueue =
+              state.playbackContext === 'library' &&
+              currentTrack !== null &&
+              !existingIds.has(currentTrack.id);
+            const queueTracks =
+              currentTrackNeedsQueue && currentTrack
+                ? [currentTrack, ...state.playlistTracks]
+                : state.playlistTracks;
+            const queueIds = new Set(queueTracks.map((track) => track.id));
+            const tracksToAppend = playlistTracksToAdd.filter((track) => !queueIds.has(track.id));
+
+            if (tracksToAppend.length === 0 && !currentTrackNeedsQueue) return;
+
+            set({
+              playlistTracks: [...queueTracks, ...tracksToAppend],
+              playbackContext: currentTrackNeedsQueue ? 'playlist' : state.playbackContext,
+              playbackIndex: currentTrackNeedsQueue ? 0 : state.playbackIndex,
+              shuffleHistoryIds: currentTrackNeedsQueue
+                ? state.currentTrack
+                  ? [state.currentTrack.id]
+                  : []
+                : state.shuffleHistoryIds,
+            });
+          }
         );
-        const existingIds = new Set(playlistTracks.map((track) => track.id));
-        const currentTrackNeedsQueue =
-          playbackContext === 'library' &&
-          currentTrack !== null &&
-          !existingIds.has(currentTrack.id);
-        const queueTracks = currentTrackNeedsQueue
-          ? [currentTrack, ...playlistTracks]
-          : playlistTracks;
-        const queueIds = new Set(queueTracks.map((track) => track.id));
-        const tracksToAppend = playlist.trackIds
-          .map((trackId) => availableTracks.get(trackId))
-          .filter((track): track is Track => Boolean(track))
-          .filter((track) => !queueIds.has(track.id));
-
-        if (tracksToAppend.length === 0 && !currentTrackNeedsQueue) return;
-
-        set({
-          playlistTracks: [...queueTracks, ...tracksToAppend],
-          playbackContext: currentTrackNeedsQueue ? 'playlist' : playbackContext,
-          playbackIndex: currentTrackNeedsQueue ? 0 : get().playbackIndex,
-          shuffleHistoryIds: currentTrackNeedsQueue
-            ? currentTrack
-              ? [currentTrack.id]
-              : []
-            : get().shuffleHistoryIds,
-        });
       },
 
       addPlaylistNext: (playlistId) => {
-        const { playlists, libraryTracks, playlistTracks, currentTrack, playbackContext } = get();
+        const { playlists, libraryTracks, playlistTracks, currentTrack } = get();
         const playlist = playlists.find((item) => item.id === playlistId);
-        if (!playlist || !currentTrack) return;
+        if (!playlist || !currentTrack) return Promise.resolve();
 
-        const availableTracks = new Map(
-          [...libraryTracks, ...playlistTracks].map((track) => [track.id, track])
+        return applyResolvedTracks(
+          resolveTracksByIds(playlist.trackIds, [
+            ...libraryTracks,
+            ...playlistTracks,
+            currentTrack,
+          ]),
+          (playlistTracksToAdd) => {
+            const state = get();
+            const latestPlaylist = state.playlists.find((item) => item.id === playlistId);
+            if (
+              !latestPlaylist ||
+              latestPlaylist.updatedAt !== playlist.updatedAt ||
+              !state.currentTrack
+            ) {
+              return;
+            }
+            const currentIndex = state.playlistTracks.findIndex(
+              (track) => track.id === state.currentTrack?.id
+            );
+            const needsAnchor = currentIndex < 0;
+            const queueTracks = needsAnchor
+              ? [state.currentTrack, ...state.playlistTracks]
+              : state.playlistTracks;
+            const anchorIndex = needsAnchor ? 0 : currentIndex;
+            const queueIds = new Set(queueTracks.map((track) => track.id));
+            const tracksToInsert = playlistTracksToAdd.filter((track) => !queueIds.has(track.id));
+
+            if (tracksToInsert.length === 0 && !needsAnchor) return;
+
+            const nextTracks = [...queueTracks];
+            nextTracks.splice(anchorIndex + 1, 0, ...tracksToInsert);
+            const nextPlaybackContext =
+              state.playbackContext === 'library' || needsAnchor
+                ? 'playlist'
+                : state.playbackContext;
+            set({
+              playlistTracks: nextTracks,
+              playbackContext: nextPlaybackContext,
+              playbackIndex:
+                nextPlaybackContext === 'playlist'
+                  ? nextTracks.findIndex((track) => track.id === state.currentTrack?.id)
+                  : state.playbackIndex,
+              shuffleHistoryIds: needsAnchor ? [state.currentTrack.id] : state.shuffleHistoryIds,
+            });
+          }
         );
-        const currentIndex = playlistTracks.findIndex((track) => track.id === currentTrack.id);
-        const needsAnchor = currentIndex < 0;
-        const queueTracks = needsAnchor ? [currentTrack, ...playlistTracks] : playlistTracks;
-        const anchorIndex = needsAnchor ? 0 : currentIndex;
-        const queueIds = new Set(queueTracks.map((track) => track.id));
-        const tracksToInsert = playlist.trackIds
-          .map((trackId) => availableTracks.get(trackId))
-          .filter((track): track is Track => Boolean(track))
-          .filter((track) => !queueIds.has(track.id));
-
-        if (tracksToInsert.length === 0 && !needsAnchor) return;
-
-        const nextTracks = [...queueTracks];
-        nextTracks.splice(anchorIndex + 1, 0, ...tracksToInsert);
-        const nextPlaybackContext =
-          playbackContext === 'library' || needsAnchor ? 'playlist' : playbackContext;
-        set({
-          playlistTracks: nextTracks,
-          playbackContext: nextPlaybackContext,
-          playbackIndex:
-            nextPlaybackContext === 'playlist'
-              ? nextTracks.findIndex((track) => track.id === currentTrack.id)
-              : get().playbackIndex,
-          shuffleHistoryIds: needsAnchor ? [currentTrack.id] : get().shuffleHistoryIds,
-        });
       },
 
       removeUnavailableFromPlaylist: (playlistId) => {
-        const { playlists, libraryTracks, playlistTracks } = get();
+        const { playlists, libraryTracks, libraryTrackIds, playlistTracks } = get();
         const playlist = playlists.find((item) => item.id === playlistId);
         if (!playlist) return;
 
-        const availableIds = new Set(
-          [...libraryTracks, ...playlistTracks].map((track) => track.id)
-        );
+        const availableIds = new Set([
+          ...libraryTrackIds,
+          ...libraryTracks.map((track) => track.id),
+          ...playlistTracks.map((track) => track.id),
+        ]);
         const trackIds = playlist.trackIds.filter((trackId) => availableIds.has(trackId));
         if (trackIds.length === playlist.trackIds.length) return;
 
+        const updatedPlaylist = { ...playlist, trackIds, updatedAt: Date.now() };
         set((state) => ({
           playlists: state.playlists.map((item) =>
-            item.id === playlistId ? { ...item, trackIds, updatedAt: Date.now() } : item
+            item.id === playlistId ? updatedPlaylist : item
           ),
         }));
+        persistLibraryDatabaseWrite(() =>
+          libraryDatabase.putCollection({ type: 'playlist', value: updatedPlaylist })
+        );
       },
 
       movePlaylistCollectionTrack: (playlistId, trackId, direction) => {
-        set((state) => {
-          const playlist = state.playlists.find((item) => item.id === playlistId);
-          if (!playlist) return state;
+        const playlist = get().playlists.find((item) => item.id === playlistId);
+        if (!playlist) return;
 
-          const index = playlist.trackIds.indexOf(trackId);
-          const targetIndex = direction === 'up' ? index - 1 : index + 1;
-          if (index < 0 || targetIndex < 0 || targetIndex >= playlist.trackIds.length) {
-            return state;
-          }
+        const index = playlist.trackIds.indexOf(trackId);
+        const targetIndex = direction === 'up' ? index - 1 : index + 1;
+        if (index < 0 || targetIndex < 0 || targetIndex >= playlist.trackIds.length) return;
 
-          const trackIds = [...playlist.trackIds];
-          [trackIds[index], trackIds[targetIndex]] = [trackIds[targetIndex], trackIds[index]];
-
-          return {
-            playlists: state.playlists.map((item) =>
-              item.id === playlistId ? { ...item, trackIds, updatedAt: Date.now() } : item
-            ),
-          };
-        });
+        const trackIds = [...playlist.trackIds];
+        [trackIds[index], trackIds[targetIndex]] = [trackIds[targetIndex], trackIds[index]];
+        const updatedPlaylist = { ...playlist, trackIds, updatedAt: Date.now() };
+        set((state) => ({
+          playlists: state.playlists.map((item) =>
+            item.id === playlistId ? updatedPlaylist : item
+          ),
+        }));
+        persistLibraryDatabaseWrite(() =>
+          libraryDatabase.putCollection({ type: 'playlist', value: updatedPlaylist })
+        );
       },
 
       clearUpcomingTracks: () => {

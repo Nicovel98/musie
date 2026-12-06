@@ -1,6 +1,18 @@
-import { useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Check, Download, Layers3, Sparkles, Upload } from 'lucide-react';
 import { usePlayerStore } from '../store/usePlayerStore';
+import { libraryDatabase } from '../store/libraryDatabase';
+import {
+  MAX_CACHED_LIBRARY_TRACKS,
+  markLibraryCatalogCompacted,
+  markLibraryCatalogUncompacted,
+} from '../store/playerPersistence';
+import { reportClientError } from '../services/errorReporter';
+import {
+  inspectStorageHealth,
+  requestPersistentStorage,
+  type StorageHealth,
+} from '../services/storageHealth';
 import {
   createLibraryBackup,
   parseLibraryBackup,
@@ -36,6 +48,12 @@ const orderThemes = <T extends string>(themes: ThemeOption<T>[], activeId: T) =>
   };
 
   return [...themes].sort((a, b) => getPriority(a) - getPriority(b));
+};
+
+const formatStorageBytes = (bytes: number | null) => {
+  if (bytes === null) return 'No disponible';
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 };
 
 const darkThemes: ThemeOption<DarkTheme>[] = [
@@ -150,11 +168,76 @@ export const SettingsView = ({
   const [backupError, setBackupError] = useState<string | null>(null);
   const [pendingImportFile, setPendingImportFile] = useState<File | null>(null);
   const importInputRef = useRef<HTMLInputElement>(null);
+  const [storageHealth, setStorageHealth] = useState<StorageHealth | null>(null);
+  const [storageLoading, setStorageLoading] = useState(true);
+  const [storageRequesting, setStorageRequesting] = useState(false);
+  const [storageMessage, setStorageMessage] = useState<string | null>(null);
+  const [storageError, setStorageError] = useState<string | null>(null);
 
-  const exportLibraryBackup = () => {
+  const refreshStorageHealth = useCallback(async () => {
+    setStorageLoading(true);
+    setStorageError(null);
+    try {
+      setStorageHealth(await inspectStorageHealth());
+    } catch (error) {
+      reportClientError('persistence', 'storage-health-inspection', error);
+      setStorageHealth(null);
+      setStorageError('No se pudo consultar el almacenamiento del navegador.');
+    } finally {
+      setStorageLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    void inspectStorageHealth()
+      .then((health) => {
+        if (active) setStorageHealth(health);
+      })
+      .catch((error: unknown) => {
+        if (!active) return;
+        reportClientError('persistence', 'storage-health-inspection', error);
+        setStorageHealth(null);
+        setStorageError('No se pudo consultar el almacenamiento del navegador.');
+      })
+      .finally(() => {
+        if (active) setStorageLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handlePersistentStorageRequest = async () => {
+    setStorageRequesting(true);
+    setStorageMessage(null);
+    setStorageError(null);
+    try {
+      const result = await requestPersistentStorage();
+      setStorageMessage(
+        result === 'granted'
+          ? 'El navegador concedió almacenamiento persistente.'
+          : result === 'denied'
+            ? 'El navegador no concedió almacenamiento persistente; los datos siguen sujetos a sus políticas de almacenamiento.'
+            : 'Este navegador no permite solicitar almacenamiento persistente.'
+      );
+      await refreshStorageHealth();
+    } catch (error) {
+      reportClientError('persistence', 'persistent-storage-request', error);
+      setStorageError('No se pudo solicitar almacenamiento persistente.');
+    } finally {
+      setStorageRequesting(false);
+    }
+  };
+
+  const exportLibraryBackup = async () => {
     try {
       const state = usePlayerStore.getState();
-      const backup = createLibraryBackup(state);
+      const libraryTracks = libraryDatabase.isSupported()
+        ? await libraryDatabase.getAllTracks()
+        : state.libraryTracks;
+      const backup = createLibraryBackup({ ...state, libraryTracks });
       const blob = new Blob([serializeLibraryBackup(backup)], {
         type: 'application/json;charset=utf-8',
       });
@@ -168,7 +251,8 @@ export const SettingsView = ({
       URL.revokeObjectURL(url);
       setBackupError(null);
       setBackupStatus('Respaldo creado. Los archivos de audio locales deben importarse de nuevo.');
-    } catch {
+    } catch (error) {
+      reportClientError('persistence', 'library-migration', error);
       setBackupStatus(null);
       setBackupError('No se pudo crear el respaldo.');
     }
@@ -196,8 +280,36 @@ export const SettingsView = ({
 
     try {
       const backup = parseLibraryBackup(await pendingImportFile.text());
+      let libraryTracks = backup.libraryTracks;
+      let libraryTrackIds = backup.libraryTracks.map((track) => track.id);
+      if (libraryDatabase.isSupported()) {
+        const migration = await libraryDatabase.migrateLegacyData({
+          tracks: backup.libraryTracks,
+          audioFiles: {},
+          collections: [
+            ...backup.albums.map((value) => ({ type: 'album' as const, value })),
+            ...backup.playlists.map((value) => ({ type: 'playlist' as const, value })),
+          ],
+        });
+        libraryTrackIds = await libraryDatabase.getTrackIds();
+        if (libraryTrackIds.length !== migration.trackCount) {
+          throw new Error('The restored library ID index failed verification.');
+        }
+        const firstPage = await libraryDatabase.getTrackPage({
+          limit: Math.min(MAX_CACHED_LIBRARY_TRACKS, Math.max(1, libraryTrackIds.length)),
+          sort: 'recent',
+        });
+        if (firstPage.tracks.length !== Math.min(MAX_CACHED_LIBRARY_TRACKS, migration.trackCount)) {
+          throw new Error('The restored library page failed verification.');
+        }
+        libraryTracks = firstPage.tracks;
+        markLibraryCatalogCompacted();
+      } else {
+        markLibraryCatalogUncompacted();
+      }
       usePlayerStore.setState({
-        libraryTracks: backup.libraryTracks,
+        libraryTracks,
+        libraryTrackIds,
         playlistTracks: backup.playlistTracks,
         favoriteTrackIds: backup.favoriteTrackIds,
         albums: backup.albums,
@@ -216,6 +328,7 @@ export const SettingsView = ({
       );
       if (importInputRef.current) importInputRef.current.value = '';
     } catch (error) {
+      reportClientError('persistence', 'library-migration', error);
       setBackupError(error instanceof Error ? error.message : 'No se pudo restaurar el respaldo.');
     }
   };
@@ -299,6 +412,70 @@ export const SettingsView = ({
               </button>
             </div>
           </div>
+        </section>
+
+        <section
+          aria-labelledby="storage-health-title"
+          aria-busy={storageLoading || storageRequesting}
+          className="space-y-4 rounded-[28px] border border-[var(--glass-border)] bg-[var(--glass-bg)] p-5 shadow-[var(--glass-shadow)] backdrop-blur-xl"
+        >
+          <div className="space-y-1">
+            <h2
+              id="storage-health-title"
+              className="text-xs font-black uppercase tracking-[0.28em] text-[var(--text-muted)]"
+            >
+              Almacenamiento del navegador
+            </h2>
+            <p className="max-w-2xl text-sm leading-6 text-[var(--text-main)]/90">
+              El navegador administra el espacio disponible. La persistencia es opcional y no puede
+              garantizarse en todos los dispositivos.
+            </p>
+          </div>
+
+          {storageLoading ? (
+            <p role="status" className="text-sm text-[var(--text-muted)]">
+              Consultando almacenamiento…
+            </p>
+          ) : storageHealth?.status === 'available' ? (
+            <div className="space-y-3">
+              <p role="status" className="text-sm text-[var(--text-main)]">
+                Uso aproximado: {formatStorageBytes(storageHealth.usageBytes)} de{' '}
+                {formatStorageBytes(storageHealth.quotaBytes)}. Persistencia:{' '}
+                {storageHealth.isPersistent === true
+                  ? 'activa'
+                  : storageHealth.isPersistent === false
+                    ? 'no concedida'
+                    : 'estado no disponible'}
+                .
+              </p>
+              {storageHealth.canRequestPersistence && storageHealth.isPersistent !== true && (
+                <button
+                  type="button"
+                  onClick={() => void handlePersistentStorageRequest()}
+                  disabled={storageRequesting}
+                  className="inline-flex items-center gap-2 rounded-full border border-[var(--accent-primary)]/30 bg-[var(--accent-primary)]/12 px-4 py-2.5 text-sm font-black text-[var(--text-main)] transition hover:bg-[var(--accent-primary)]/20 disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  {storageRequesting ? 'Solicitando…' : 'Solicitar almacenamiento persistente'}
+                </button>
+              )}
+            </div>
+          ) : (
+            <p role="status" className="text-sm text-[var(--text-muted)]">
+              Este navegador no permite consultar el almacenamiento local. Musie seguirá
+              funcionando, pero el navegador puede administrar o eliminar esos datos.
+            </p>
+          )}
+
+          {storageMessage && (
+            <p role="status" className="text-sm font-semibold text-[var(--accent-primary)]">
+              {storageMessage}
+            </p>
+          )}
+          {storageError && (
+            <p role="alert" className="text-sm font-semibold text-red-400">
+              {storageError}
+            </p>
+          )}
         </section>
 
         <section className="space-y-4 rounded-[28px] border border-[var(--glass-border)] bg-[var(--glass-bg)] p-5 shadow-[var(--glass-shadow)] backdrop-blur-xl">

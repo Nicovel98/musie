@@ -1,9 +1,14 @@
 import { useState } from 'react';
 import type { DragEvent } from 'react';
 import { ChevronDown, ChevronUp, GripVertical, X } from 'lucide-react';
+import {
+  getLibraryTrackById,
+  reportLibraryTrackBrowserError,
+  useLibraryTrackBrowser,
+} from '../hooks/useLibraryTrackBrowser';
 import type { PlaylistCollection } from '../types/playlist';
 import type { Track } from '../types/track';
-import { IconButton, Modal } from './UIPrimitives';
+import { IconButton, Modal, SearchField } from './UIPrimitives';
 
 export type PlaylistModalRequest =
   | { type: 'create'; seedTrackId: string | null; initialTrackIds: string[] }
@@ -40,6 +45,8 @@ export const PlaylistCollectionModal = ({
   );
   const [draggedPlaylistTrackId, setDraggedPlaylistTrackId] = useState<string | null>(null);
   const [dropTargetTrackId, setDropTargetTrackId] = useState<string | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
+  const trackBrowser = useLibraryTrackBrowser(libraryTracks);
 
   const handlePlaylistDragStart = (event: DragEvent<HTMLLabelElement>, trackId: string) => {
     if (!editingPlaylistId || !playlistTrackIds.includes(trackId)) {
@@ -74,15 +81,24 @@ export const PlaylistCollectionModal = ({
     setDropTargetTrackId(null);
   };
 
-  const savePlaylist = () => {
+  const savePlaylist = async () => {
     const name = playlistName.trim();
     if (!name) return;
+    setIsSaving(true);
 
     const description = playlistDescription.trim();
-    const selectedTracks = playlistTrackIds
-      .map((trackId) => libraryTracks.find((track) => track.id === trackId))
-      .filter((track): track is Track => Boolean(track));
-    const coverUrl = selectedTracks[0]?.coverUrl ?? queueTracks[0]?.coverUrl ?? '';
+    let firstSelectedTrack: Track | undefined;
+    if (playlistTrackIds[0]) {
+      try {
+        firstSelectedTrack = await getLibraryTrackById(playlistTrackIds[0], [
+          ...trackBrowser.tracks,
+          ...libraryTracks,
+        ]);
+      } catch (error) {
+        reportLibraryTrackBrowserError(error);
+      }
+    }
+    const coverUrl = firstSelectedTrack?.coverUrl ?? queueTracks[0]?.coverUrl ?? '';
 
     if (editingPlaylistId) {
       onUpdate(editingPlaylistId, {
@@ -155,13 +171,34 @@ export const PlaylistCollectionModal = ({
               Arrastra las canciones seleccionadas para cambiar su orden.
             </p>
           )}
-          <div className="mt-2 max-h-52 space-y-1 overflow-y-auto rounded-2xl border border-[var(--glass-border)] p-2">
-            {libraryTracks.length === 0 ? (
+          <SearchField
+            value={trackBrowser.query}
+            onChange={(event) => trackBrowser.setQuery(event.target.value)}
+            placeholder="Título o artista"
+            label="Buscar canciones"
+            className="mt-3 flex items-center gap-3 rounded-2xl border border-[var(--glass-border)] bg-[var(--bg-elevated)] px-3 py-2"
+            inputClassName="w-full bg-transparent text-xs font-semibold text-[var(--text-main)] outline-none placeholder:text-[var(--text-muted)]"
+          />
+          <div
+            aria-busy={trackBrowser.isLoading}
+            className="mt-2 max-h-52 space-y-1 overflow-y-auto rounded-2xl border border-[var(--glass-border)] p-2"
+          >
+            {trackBrowser.isLoading ? (
+              <p role="status" className="px-3 py-4 text-center text-xs text-[var(--text-muted)]">
+                Cargando canciones…
+              </p>
+            ) : trackBrowser.failed ? (
+              <p role="alert" className="px-3 py-4 text-center text-xs text-red-400">
+                No se pudieron cargar las canciones de la biblioteca.
+              </p>
+            ) : trackBrowser.tracks.length === 0 ? (
               <p className="px-3 py-4 text-center text-xs text-[var(--text-muted)]">
-                No hay canciones disponibles.
+                {trackBrowser.query
+                  ? 'No hay canciones que coincidan con la búsqueda.'
+                  : 'No hay canciones disponibles.'}
               </p>
             ) : (
-              libraryTracks.map((track) => {
+              trackBrowser.tracks.map((track) => {
                 const selected = playlistTrackIds.includes(track.id);
                 const selectedIndex = playlistTrackIds.indexOf(track.id);
                 return (
@@ -272,6 +309,30 @@ export const PlaylistCollectionModal = ({
               })
             )}
           </div>
+          <p role="status" className="mt-2 text-center text-[10px] text-[var(--text-muted)]">
+            Página {trackBrowser.pageIndex + 1}
+            {trackBrowser.pageCount ? ` de ${trackBrowser.pageCount}` : ''}
+          </p>
+          {(trackBrowser.hasPreviousPage || trackBrowser.hasNextPage) && (
+            <nav aria-label="Paginación de canciones" className="mt-2 flex justify-center gap-2">
+              <button
+                type="button"
+                onClick={trackBrowser.previousPage}
+                disabled={!trackBrowser.hasPreviousPage}
+                className="rounded-full border border-[var(--glass-border)] px-3 py-2 text-[10px] font-bold text-[var(--text-main)] disabled:opacity-40"
+              >
+                Anterior
+              </button>
+              <button
+                type="button"
+                onClick={trackBrowser.nextPage}
+                disabled={!trackBrowser.hasNextPage || trackBrowser.isLoading}
+                className="rounded-full border border-[var(--glass-border)] px-3 py-2 text-[10px] font-bold text-[var(--text-main)] disabled:opacity-40"
+              >
+                Siguiente
+              </button>
+            </nav>
+          )}
         </div>
       </div>
       <div className="mt-5 flex justify-end gap-2">
@@ -285,10 +346,10 @@ export const PlaylistCollectionModal = ({
         <button
           type="button"
           onClick={savePlaylist}
-          disabled={!playlistName.trim()}
+          disabled={!playlistName.trim() || isSaving}
           className="rounded-full bg-[var(--accent-primary)] px-4 py-2 text-xs font-black text-[var(--bg-main)] disabled:cursor-not-allowed disabled:opacity-40"
         >
-          {isEditing ? 'Guardar cambios' : 'Guardar playlist'}
+          {isSaving ? 'Guardando…' : isEditing ? 'Guardar cambios' : 'Guardar playlist'}
         </button>
       </div>
     </Modal>

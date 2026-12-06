@@ -20,6 +20,10 @@ interface MockHowlInstance {
 const playbackProbe = vi.hoisted(() => ({
   beforePlay: null as ((instance: unknown) => void) | null,
   instances: [] as MockHowlInstance[],
+  getAudio: vi.fn(),
+  getTrack: vi.fn(),
+  getTracksByIds: vi.fn(),
+  isDatabaseSupported: vi.fn(() => false),
 }));
 
 vi.mock('howler', () => ({
@@ -71,6 +75,15 @@ vi.mock('idb-keyval', () => ({
   del: vi.fn(async () => undefined),
 }));
 
+vi.mock('./libraryDatabase', () => ({
+  libraryDatabase: {
+    isSupported: playbackProbe.isDatabaseSupported,
+    getAudio: playbackProbe.getAudio,
+    getTrack: playbackProbe.getTrack,
+    getTracksByIds: playbackProbe.getTracksByIds,
+  },
+}));
+
 import { usePlayerStore } from './usePlayerStore';
 
 const createTrack = (id: string) => ({
@@ -87,6 +100,11 @@ describe('track switching playback', () => {
   beforeEach(() => {
     playbackProbe.beforePlay = null;
     playbackProbe.instances.length = 0;
+    playbackProbe.getAudio.mockReset();
+    playbackProbe.getTrack.mockReset();
+    playbackProbe.getTracksByIds.mockReset();
+    playbackProbe.isDatabaseSupported.mockReset();
+    playbackProbe.isDatabaseSupported.mockReturnValue(false);
     vi.stubGlobal('URL', {
       ...URL,
       createObjectURL: vi.fn(() => 'blob:test-audio'),
@@ -94,6 +112,7 @@ describe('track switching playback', () => {
     });
     usePlayerStore.setState({
       libraryTracks: [],
+      libraryTrackIds: [],
       playlistTracks: [],
       currentTrack: null,
       playbackContext: 'library',
@@ -140,6 +159,67 @@ describe('track switching playback', () => {
     expect(secondHowl).toBe(usePlayerStore.getState().howl);
     expect(usePlayerStore.getState().currentTrack?.id).toBe('second');
     expect(usePlayerStore.getState().isPlaying).toBe(true);
+  });
+
+  it('loads local audio from IndexedDB when the track has no in-memory blob', async () => {
+    const track = { ...createTrack('lazy-local'), fileData: undefined };
+    const audioBlob = new Blob(['audio'], { type: 'audio/mpeg' });
+    playbackProbe.getAudio.mockResolvedValue(audioBlob);
+
+    usePlayerStore.getState().setTrack(track);
+    await vi.waitFor(() => {
+      expect(usePlayerStore.getState().currentTrack?.id).toBe(track.id);
+    });
+
+    expect(playbackProbe.getAudio).toHaveBeenCalledWith(track.id);
+    expect(usePlayerStore.getState().currentTrack?.fileData).toBe(audioBlob);
+    expect(playbackProbe.instances).toHaveLength(1);
+    expect(usePlayerStore.getState().isPlaying).toBe(true);
+  });
+
+  it('surfaces an error when the persisted local audio blob is missing', async () => {
+    const track = { ...createTrack('missing-local'), fileData: undefined };
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    playbackProbe.getAudio.mockResolvedValue(undefined);
+
+    usePlayerStore.getState().setTrack(track);
+    await vi.waitFor(() => {
+      expect(usePlayerStore.getState().playbackError).toContain('No se encontró');
+    });
+
+    expect(playbackProbe.instances).toHaveLength(0);
+    expect(consoleError).toHaveBeenCalledWith(
+      '[musie:error]',
+      expect.objectContaining({ context: 'playback-load', errorType: 'Error' })
+    );
+    consoleError.mockRestore();
+  });
+
+  it('does not replace a newer track when an older audio lookup resolves late', async () => {
+    const localTrack = { ...createTrack('late-local'), fileData: undefined };
+    const remoteTrack = {
+      id: 'newer-remote',
+      title: 'newer-remote',
+      artist: 'Test artist',
+      coverUrl: '/cover.jpg',
+      audioUrl: 'https://example.test/newer.mp3',
+      source: 'remote' as const,
+    };
+    let resolveAudio: ((blob: Blob) => void) | undefined;
+    playbackProbe.getAudio.mockImplementation(
+      () =>
+        new Promise<Blob>((resolve) => {
+          resolveAudio = resolve;
+        })
+    );
+
+    usePlayerStore.getState().setTrack(localTrack);
+    usePlayerStore.getState().setTrack(remoteTrack);
+    resolveAudio?.(new Blob(['audio'], { type: 'audio/mpeg' }));
+    await Promise.resolve();
+
+    expect(usePlayerStore.getState().currentTrack?.id).toBe(remoteTrack.id);
+    expect(playbackProbe.instances).toHaveLength(1);
   });
 
   it('ignores a late end callback while replacing the active Howl', () => {
@@ -388,7 +468,7 @@ describe('track switching playback', () => {
     expect(usePlayerStore.getState().playbackIndex).toBe(0);
   });
 
-  it('appends only new tracks from a saved playlist without replacing the active queue', () => {
+  it('appends only new tracks from a saved playlist without replacing the active queue', async () => {
     const firstTrack = createTrack('first');
     const existingTrack = createTrack('existing');
     const appendedTrack = createTrack('appended');
@@ -408,7 +488,7 @@ describe('track switching playback', () => {
       ],
     });
 
-    usePlayerStore.getState().appendPlaylistToQueue('saved');
+    await usePlayerStore.getState().appendPlaylistToQueue('saved');
 
     expect(usePlayerStore.getState().playlistTracks.map((track) => track.id)).toEqual([
       'first',
@@ -417,7 +497,38 @@ describe('track switching playback', () => {
     ]);
   });
 
-  it('recalculates the playlist anchor when adding tracks after a library track', () => {
+  it('loads saved playlist metadata from IndexedDB when only the ID index is cached', async () => {
+    const firstTrack = createTrack('first');
+    const secondTrack = createTrack('second');
+    playbackProbe.isDatabaseSupported.mockReturnValue(true);
+    playbackProbe.getTracksByIds.mockResolvedValue([firstTrack, secondTrack]);
+    usePlayerStore.setState({
+      libraryTracks: [],
+      libraryTrackIds: ['first', 'second'],
+      playlistTracks: [],
+      playlists: [
+        {
+          id: 'saved',
+          name: 'Saved',
+          description: '',
+          coverUrl: '',
+          trackIds: ['second', 'first'],
+          createdAt: 1,
+          updatedAt: 1,
+        },
+      ],
+    });
+
+    await usePlayerStore.getState().loadPlaylist('saved');
+
+    expect(playbackProbe.getTracksByIds).toHaveBeenCalledWith(['second', 'first']);
+    expect(usePlayerStore.getState().playlistTracks.map((track) => track.id)).toEqual([
+      'second',
+      'first',
+    ]);
+  });
+
+  it('recalculates the playlist anchor when adding tracks after a library track', async () => {
     const currentTrack = createTrack('current');
     const queuedTrack = createTrack('queued');
     const addedTrack = createTrack('added');
@@ -439,7 +550,7 @@ describe('track switching playback', () => {
       ],
     });
 
-    usePlayerStore.getState().addPlaylistNext('saved-next');
+    await usePlayerStore.getState().addPlaylistNext('saved-next');
 
     expect(usePlayerStore.getState().playbackContext).toBe('playlist');
     expect(usePlayerStore.getState().playbackIndex).toBe(0);
@@ -447,7 +558,7 @@ describe('track switching playback', () => {
     expect(usePlayerStore.getState().currentTrack?.id).toBe('added');
   });
 
-  it('inserts a saved playlist after the current track without replacing the queue', () => {
+  it('inserts a saved playlist after the current track without replacing the queue', async () => {
     const currentTrack = createTrack('current');
     const existingTrack = createTrack('existing');
     const firstSavedTrack = createTrack('saved-first');
@@ -469,7 +580,7 @@ describe('track switching playback', () => {
     });
 
     usePlayerStore.getState().setTrack(currentTrack, 'playlist');
-    usePlayerStore.getState().addPlaylistNext('saved');
+    await usePlayerStore.getState().addPlaylistNext('saved');
 
     expect(usePlayerStore.getState().playlistTracks.map((track) => track.id)).toEqual([
       'current',
@@ -500,7 +611,7 @@ describe('track switching playback', () => {
     expect(usePlayerStore.getState().isPlaying).toBe(true);
   });
 
-  it('keeps a library track as the queue anchor when appending a saved playlist', () => {
+  it('keeps a library track as the queue anchor when appending a saved playlist', async () => {
     const libraryTrack = createTrack('library-current');
     const playlistTrack = createTrack('saved-next');
     usePlayerStore.setState({
@@ -520,7 +631,7 @@ describe('track switching playback', () => {
     });
 
     usePlayerStore.getState().setTrack(libraryTrack, 'library');
-    usePlayerStore.getState().appendPlaylistToQueue('saved');
+    await usePlayerStore.getState().appendPlaylistToQueue('saved');
     usePlayerStore.getState().playNextTrack();
 
     expect(usePlayerStore.getState().currentTrack?.id).toBe('saved-next');
@@ -666,5 +777,82 @@ describe('track switching playback', () => {
     expect(usePlayerStore.getState().currentTrack?.id).toBe('second');
     expect(usePlayerStore.getState().shuffleHistoryIds).toEqual(['first', 'second']);
     vi.restoreAllMocks();
+  });
+
+  it('loads the next library track by ID when metadata is not cached', async () => {
+    const firstTrack = createTrack('first');
+    const secondTrack = {
+      ...createTrack('second'),
+      audioUrl: 'https://example.com/second.mp3',
+      fileData: undefined,
+      source: 'remote' as const,
+    };
+    playbackProbe.isDatabaseSupported.mockReturnValue(true);
+    playbackProbe.getTrack.mockResolvedValue(secondTrack);
+    usePlayerStore.setState({
+      libraryTracks: [firstTrack],
+      libraryTrackIds: ['first', 'second', 'third'],
+    });
+
+    usePlayerStore.getState().setTrack(firstTrack, 'library');
+    await usePlayerStore.getState().playNextTrack();
+
+    expect(playbackProbe.getTrack).toHaveBeenCalledWith('second');
+    expect(usePlayerStore.getState().currentTrack?.id).toBe('second');
+    expect(usePlayerStore.getState().playbackIndex).toBe(1);
+  });
+
+  it('uses the full library ID list for shuffle when only a page is cached', async () => {
+    const firstTrack = createTrack('first');
+    const secondTrack = {
+      ...createTrack('second'),
+      audioUrl: 'https://example.com/second.mp3',
+      fileData: undefined,
+      source: 'remote' as const,
+    };
+    playbackProbe.isDatabaseSupported.mockReturnValue(true);
+    playbackProbe.getTrack.mockResolvedValue(secondTrack);
+    usePlayerStore.setState({
+      libraryTracks: [firstTrack],
+      libraryTrackIds: ['first', 'second', 'third'],
+    });
+
+    usePlayerStore.getState().setTrack(firstTrack, 'library');
+    usePlayerStore.getState().toggleShuffle();
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    await usePlayerStore.getState().playNextTrack();
+
+    expect(playbackProbe.getTrack).toHaveBeenCalledWith('second');
+    expect(usePlayerStore.getState().currentTrack?.id).toBe('second');
+    expect(usePlayerStore.getState().shuffleHistoryIds).toEqual(['first', 'second']);
+    vi.restoreAllMocks();
+  });
+
+  it('restores the previous shuffled track from the uncached library catalog', async () => {
+    const firstTrack = createTrack('first');
+    const secondTrack = {
+      ...createTrack('second'),
+      audioUrl: 'https://example.com/second.mp3',
+      fileData: undefined,
+      source: 'remote' as const,
+    };
+    const thirdTrack = createTrack('third');
+    playbackProbe.isDatabaseSupported.mockReturnValue(true);
+    playbackProbe.getTrack.mockResolvedValue(secondTrack);
+    usePlayerStore.setState({
+      libraryTracks: [firstTrack],
+      libraryTrackIds: ['first', 'second', 'third'],
+      currentTrack: thirdTrack,
+      playbackContext: 'library',
+      playbackIndex: 2,
+      shuffleEnabled: true,
+      shuffleHistoryIds: ['first', 'second', 'third'],
+    });
+
+    await usePlayerStore.getState().playPreviousTrack();
+
+    expect(playbackProbe.getTrack).toHaveBeenCalledWith('second');
+    expect(usePlayerStore.getState().currentTrack?.id).toBe('second');
+    expect(usePlayerStore.getState().shuffleHistoryIds).toEqual(['first', 'second']);
   });
 });

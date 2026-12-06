@@ -9,6 +9,7 @@ import type { View } from '../types/navigation';
 import type { Track } from '../types/track';
 import { usePlayerStore } from '../store/usePlayerStore';
 import { CoverSearchModal } from './CoverSearchModal';
+import { useMediaSession } from '../hooks/useMediaSession';
 
 const Library = lazy(() => import('./Library').then((module) => ({ default: module.Library })));
 const EqualizerView = lazy(() =>
@@ -78,6 +79,7 @@ export const AppShell = ({
 }: AppShellProps) => {
   const [coverSearchTrack, setCoverSearchTrack] = useState<Track | null>(null);
   const updateTrackMetadata = usePlayerStore((state) => state.updateTrackMetadata);
+  useMediaSession();
   const navigateView = (view: View) => {
     if (view === 'lyrics') {
       setLibraryTab('library');

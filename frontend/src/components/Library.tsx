@@ -26,6 +26,7 @@ import {
   MoreHorizontal,
 } from 'lucide-react';
 import { usePlayerStore } from '../store/usePlayerStore';
+import { libraryDatabase } from '../store/libraryDatabase';
 import { readTrackDuration } from '../store/trackMetadata';
 import type { Track } from '../types/track';
 import type { PlaylistCollection } from '../types/playlist';
@@ -49,7 +50,30 @@ interface LibraryProps {
 }
 
 const LIBRARY_SECTION_STORAGE_KEY = 'musie:library-section';
+const TRACKS_PER_PAGE = 100;
 type LibrarySection = 'tracks' | 'albums' | 'lyrics';
+
+interface IndexedLibraryPage {
+  filterKey: string;
+  index: number;
+  tracks: Track[];
+  nextCursor: string | null;
+  failed: boolean;
+}
+
+interface IndexedLongTrackResult {
+  libraryTrackIds: string[];
+  tracks: Track[];
+  totalCount: number;
+  failed: boolean;
+}
+
+const reportLibraryPageError = (error: unknown) => {
+  reportClientError('persistence', 'library-page', error);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('musie-storage-error'));
+  }
+};
 
 export const Library = ({
   useThemeAudioColors = true,
@@ -60,6 +84,7 @@ export const Library = ({
   setSection,
 }: LibraryProps) => {
   const [searchQuery, setSearchQuery] = useState('');
+  const [trackPageState, setTrackPageState] = useState({ filterKey: '', index: 0 });
   const [playlistSearchQuery, setPlaylistSearchQuery] = useState('');
   const [sortMode, setSortMode] = useState<'recent' | 'title' | 'artist'>('recent');
   const [showFavoritesOnly, setShowFavoritesOnly] = useState(false);
@@ -95,8 +120,19 @@ export const Library = ({
   const playlistActionsButtonRef = useRef<HTMLButtonElement | null>(null);
   const playlistMenuRef = useRef<HTMLDivElement | null>(null);
   const playlistDeleteDialogRef = useRef<HTMLDivElement>(null);
+  const loadedTrackStatusRef = useRef<HTMLParagraphElement | null>(null);
   const pendingDurationReadsRef = useRef(new Set<string>());
+  const trackPageCursorsRef = useRef(new Map<string, string>());
+  const shouldFocusPageStatusRef = useRef(false);
+  const [indexedLibraryPage, setIndexedLibraryPage] = useState<IndexedLibraryPage | null>(null);
+  const [indexedLyricsResult, setIndexedLyricsResult] = useState<{
+    libraryTrackIds: string[];
+    tracks: Track[];
+  } | null>(null);
+  const [indexedLongTrackResult, setIndexedLongTrackResult] =
+    useState<IndexedLongTrackResult | null>(null);
   const libraryTracks = usePlayerStore((state) => state.libraryTracks);
+  const libraryTrackIds = usePlayerStore((state) => state.libraryTrackIds);
   const playlistTracks = usePlayerStore((state) => state.playlistTracks);
   const favoriteTrackIds = usePlayerStore((state) => state.favoriteTrackIds);
   const addSongs = usePlayerStore((state) => state.addSongs);
@@ -183,10 +219,13 @@ export const Library = ({
     () => new Set(playlistTracks.map((track) => track.id)),
     [playlistTracks]
   );
-  const favoriteTrackIdSet = useMemo(() => new Set(favoriteTrackIds), [favoriteTrackIds]);
   const favoriteSourceTracks = useMemo(
     () => mergeTracksById(libraryTracks, playlistTracks),
     [libraryTracks, playlistTracks]
+  );
+  const libraryTracksById = useMemo(
+    () => new Map(libraryTracks.map((track) => [track.id, track])),
+    [libraryTracks]
   );
   const sourceLibraryTracks = useMemo(
     () =>
@@ -198,45 +237,6 @@ export const Library = ({
       ),
     [activeTab, favoriteSourceTracks, favoriteTrackIds, libraryTracks, showFavoritesOnly]
   );
-
-  useEffect(() => {
-    let isActive = true;
-    const abortController = new AbortController();
-    const tracksWithoutDuration = libraryTracks.filter(
-      (track) => track.durationSeconds === undefined && (track.fileData || track.audioUrl)
-    );
-    const pendingTracks = tracksWithoutDuration.filter((track) => {
-      if (pendingDurationReadsRef.current.has(track.id)) return false;
-
-      pendingDurationReadsRef.current.add(track.id);
-      return true;
-    });
-    let nextTrackIndex = 0;
-
-    const readNextDuration = async () => {
-      while (nextTrackIndex < pendingTracks.length) {
-        const track = pendingTracks[nextTrackIndex];
-        nextTrackIndex += 1;
-        const source = track.fileData || track.audioUrl;
-
-        await readTrackDuration(source, abortController.signal)
-          .then((durationSeconds) => {
-            if (isActive && durationSeconds !== undefined) {
-              updateTrackMetadata(track.id, { durationSeconds });
-            }
-          })
-          .catch(() => undefined)
-          .finally(() => pendingDurationReadsRef.current.delete(track.id));
-      }
-    };
-
-    void Promise.all([readNextDuration(), readNextDuration()]);
-
-    return () => {
-      isActive = false;
-      abortController.abort();
-    };
-  }, [libraryTracks, updateTrackMetadata]);
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
   const visibleLibraryTracks = useMemo(
@@ -255,8 +255,264 @@ export const Library = ({
     () => sortLibraryTracks(visibleLibraryTracks, sortMode, favoriteTrackIds, activeTab),
     [activeTab, favoriteTrackIds, sortMode, visibleLibraryTracks]
   );
+  const databasePagingEnabled =
+    libraryDatabase.isSupported() &&
+    librarySection === 'tracks' &&
+    (activeTab === 'library' || activeTab === 'favorites');
+  const pageTrackIds =
+    activeTab === 'favorites' || showFavoritesOnly ? favoriteTrackIds : undefined;
+  const pageFilterKey = JSON.stringify([
+    activeTab,
+    normalizedQuery,
+    sortMode,
+    showFavoritesOnly,
+    pageTrackIds,
+  ]);
+  const trackPageIndex = trackPageState.filterKey === pageFilterKey ? trackPageState.index : 0;
+  const fallbackTrackPageCount = Math.max(1, Math.ceil(librarySongs.length / TRACKS_PER_PAGE));
+  const activeTrackPageIndex = databasePagingEnabled
+    ? trackPageIndex
+    : Math.min(trackPageIndex, fallbackTrackPageCount - 1);
+  const trackPageCount = databasePagingEnabled
+    ? Math.max(1, activeTrackPageIndex + 1)
+    : fallbackTrackPageCount;
+  const currentIndexedPage =
+    indexedLibraryPage?.filterKey === pageFilterKey &&
+    indexedLibraryPage.index === activeTrackPageIndex
+      ? indexedLibraryPage
+      : null;
+  const isIndexedPageLoading = databasePagingEnabled && !currentIndexedPage;
+
+  useEffect(() => {
+    if (!databasePagingEnabled) return;
+
+    let isActive = true;
+    const cursorKey = `${pageFilterKey}:${activeTrackPageIndex}`;
+    const cursor =
+      activeTrackPageIndex === 0 ? undefined : trackPageCursorsRef.current.get(cursorKey);
+    if (activeTrackPageIndex === 0) {
+      for (const key of trackPageCursorsRef.current.keys()) {
+        if (key.startsWith(`${pageFilterKey}:`)) trackPageCursorsRef.current.delete(key);
+      }
+    }
+
+    void libraryDatabase
+      .getTrackPage({
+        limit: TRACKS_PER_PAGE,
+        sort: sortMode,
+        query: normalizedQuery || undefined,
+        trackIds: pageTrackIds,
+        cursor,
+      })
+      .then((page) => {
+        if (!isActive) return;
+        if (page.nextCursor) {
+          trackPageCursorsRef.current.set(
+            `${pageFilterKey}:${activeTrackPageIndex + 1}`,
+            page.nextCursor
+          );
+        }
+        const latestTracksById = new Map(
+          usePlayerStore.getState().libraryTracks.map((track) => [track.id, track])
+        );
+        setIndexedLibraryPage({
+          filterKey: pageFilterKey,
+          index: activeTrackPageIndex,
+          tracks: page.tracks.map((track) => ({
+            ...track,
+            ...latestTracksById.get(track.id),
+          })),
+          nextCursor: page.nextCursor,
+          failed: false,
+        });
+      })
+      .catch((error: unknown) => {
+        if (!isActive) return;
+        reportLibraryPageError(error);
+        setIndexedLibraryPage({
+          filterKey: pageFilterKey,
+          index: activeTrackPageIndex,
+          tracks: [],
+          nextCursor: null,
+          failed: true,
+        });
+      });
+
+    return () => {
+      isActive = false;
+    };
+  }, [
+    activeTrackPageIndex,
+    databasePagingEnabled,
+    pageTrackIds,
+    libraryTracks.length,
+    normalizedQuery,
+    pageFilterKey,
+    sortMode,
+  ]);
+
+  useEffect(() => {
+    if (!libraryDatabase.isSupported() || activeTab !== 'library' || librarySection !== 'lyrics')
+      return;
+
+    let isActive = true;
+    void libraryDatabase
+      .getTracksWithLyrics()
+      .then((tracks) => {
+        if (isActive) setIndexedLyricsResult({ libraryTrackIds, tracks });
+      })
+      .catch((error: unknown) => {
+        if (!isActive) return;
+        reportLibraryPageError(error);
+        setIndexedLyricsResult({ libraryTrackIds, tracks: [] });
+      });
+
+    return () => {
+      isActive = false;
+    };
+  }, [activeTab, librarySection, libraryTrackIds]);
+
+  useEffect(() => {
+    if (!libraryDatabase.isSupported() || activeTab !== 'library' || librarySection !== 'tracks')
+      return;
+
+    let isActive = true;
+    void libraryDatabase
+      .getLongestTracks(5)
+      .then(({ tracks, totalCount }) => {
+        if (isActive) {
+          setIndexedLongTrackResult({
+            libraryTrackIds,
+            tracks,
+            totalCount,
+            failed: false,
+          });
+        }
+      })
+      .catch((error: unknown) => {
+        if (!isActive) return;
+        reportLibraryPageError(error);
+        setIndexedLongTrackResult({
+          libraryTrackIds,
+          tracks: [],
+          totalCount: 0,
+          failed: true,
+        });
+      });
+
+    return () => {
+      isActive = false;
+    };
+  }, [activeTab, librarySection, libraryTrackIds]);
+
+  const indexedLyricsTracks = useMemo(
+    () =>
+      indexedLyricsResult?.libraryTrackIds === libraryTrackIds ? indexedLyricsResult.tracks : [],
+    [indexedLyricsResult, libraryTrackIds]
+  );
+  const isIndexedLyricsLoading =
+    libraryDatabase.isSupported() &&
+    activeTab === 'library' &&
+    librarySection === 'lyrics' &&
+    indexedLyricsResult?.libraryTrackIds !== libraryTrackIds;
+
+  const visibleLibrarySongs = useMemo(() => {
+    if (databasePagingEnabled && !currentIndexedPage?.failed) {
+      return (
+        currentIndexedPage?.tracks.map((track) => {
+          const storedTrack = libraryTracksById.get(track.id);
+          return storedTrack ? { ...track, ...storedTrack } : track;
+        }) ?? []
+      );
+    }
+    return librarySongs.slice(
+      activeTrackPageIndex * TRACKS_PER_PAGE,
+      (activeTrackPageIndex + 1) * TRACKS_PER_PAGE
+    );
+  }, [
+    activeTrackPageIndex,
+    currentIndexedPage,
+    databasePagingEnabled,
+    librarySongs,
+    libraryTracksById,
+  ]);
+  useEffect(() => {
+    let isActive = true;
+    const abortController = new AbortController();
+    const pendingTracks = visibleLibrarySongs.filter((track) => {
+      if (
+        track.durationSeconds !== undefined ||
+        (!track.fileData && !track.audioUrl && track.source !== 'local') ||
+        pendingDurationReadsRef.current.has(track.id)
+      ) {
+        return false;
+      }
+
+      pendingDurationReadsRef.current.add(track.id);
+      return true;
+    });
+    let nextTrackIndex = 0;
+
+    const readNextDuration = async () => {
+      while (nextTrackIndex < pendingTracks.length) {
+        const track = pendingTracks[nextTrackIndex];
+        nextTrackIndex += 1;
+        try {
+          const source =
+            track.fileData ||
+            track.audioUrl ||
+            (track.source === 'local' ? await libraryDatabase.getAudio(track.id) : undefined);
+          if (!source) continue;
+
+          const durationSeconds = await readTrackDuration(source, abortController.signal);
+          if (isActive && durationSeconds !== undefined) {
+            updateTrackMetadata(track.id, { durationSeconds });
+          }
+        } catch (error) {
+          if (!abortController.signal.aborted) {
+            reportClientError('persistence', 'library-page', error);
+          }
+        } finally {
+          pendingDurationReadsRef.current.delete(track.id);
+        }
+      }
+    };
+
+    void Promise.all([readNextDuration(), readNextDuration()]);
+
+    return () => {
+      isActive = false;
+      abortController.abort();
+    };
+  }, [updateTrackMetadata, visibleLibrarySongs]);
+
+  const changeTrackPage = (nextPageIndex: number) => {
+    const boundedPageIndex = databasePagingEnabled
+      ? Math.max(0, nextPageIndex)
+      : Math.min(Math.max(0, nextPageIndex), trackPageCount - 1);
+    if (
+      databasePagingEnabled &&
+      !currentIndexedPage?.failed &&
+      boundedPageIndex > activeTrackPageIndex &&
+      !currentIndexedPage?.nextCursor
+    ) {
+      return;
+    }
+    shouldFocusPageStatusRef.current = true;
+    setTrackPageState({ filterKey: pageFilterKey, index: boundedPageIndex });
+  };
+  useEffect(() => {
+    if (!shouldFocusPageStatusRef.current || isIndexedPageLoading) return;
+    shouldFocusPageStatusRef.current = false;
+    requestAnimationFrame(() => loadedTrackStatusRef.current?.focus());
+  }, [activeTrackPageIndex, isIndexedPageLoading]);
+  const hasPreviousTrackPage = activeTrackPageIndex > 0;
+  const hasNextTrackPage =
+    databasePagingEnabled && !currentIndexedPage?.failed
+      ? Boolean(currentIndexedPage?.nextCursor)
+      : activeTrackPageIndex < trackPageCount - 1;
   const savedLyricsSongs = useMemo(() => {
-    const filteredTracks = libraryTracks.filter((track) => {
+    const filteredTracks = mergeTracksById(indexedLyricsTracks, libraryTracks).filter((track) => {
       if (!track.lyrics) return false;
       if (!normalizedQuery) return true;
       return (
@@ -266,18 +522,25 @@ export const Library = ({
     });
 
     return sortLibraryTracks(filteredTracks, sortMode, favoriteTrackIds, 'library');
-  }, [favoriteTrackIds, libraryTracks, normalizedQuery, sortMode]);
-  const longTracks = useMemo(
+  }, [favoriteTrackIds, indexedLyricsTracks, libraryTracks, normalizedQuery, sortMode]);
+  const fallbackLongTracks = useMemo(
     () =>
       libraryTracks
         .filter((track) => (track.durationSeconds ?? 0) > 15 * 60)
         .sort((a, b) => (b.durationSeconds ?? 0) - (a.durationSeconds ?? 0)),
     [libraryTracks]
   );
-  const albumTracksById = useMemo(
-    () => new Map(libraryTracks.map((track) => [track.id, track])),
-    [libraryTracks]
-  );
+  const currentIndexedLongTracks =
+    indexedLongTrackResult?.libraryTrackIds === libraryTrackIds ? indexedLongTrackResult : null;
+  const longTracks = currentIndexedLongTracks?.tracks ?? fallbackLongTracks.slice(0, 5);
+  const longTrackCount = currentIndexedLongTracks?.totalCount ?? fallbackLongTracks.length;
+  const isLongTracksFailed = currentIndexedLongTracks?.failed ?? false;
+  const isLongTracksLoading =
+    libraryDatabase.isSupported() &&
+    activeTab === 'library' &&
+    librarySection === 'tracks' &&
+    !currentIndexedLongTracks;
+  const albumTracksById = libraryTracksById;
 
   const currentPlaylistIndex = playlistTracks.findIndex((track) => track.id === currentTrack?.id);
   const isPlaylistContext = playbackContext === 'playlist';
@@ -315,8 +578,34 @@ export const Library = ({
     setPendingRemoveTrackId(null);
   };
 
-  const handlePlayFavorites = () => {
-    const tracks = favoriteSourceTracks.filter((track) => favoriteTrackIdSet.has(track.id));
+  const resolveLibraryTracks = async (trackIds: string[], cachedTracks: Track[]) => {
+    const tracksById = new Map(cachedTracks.map((track) => [track.id, track]));
+    const missingTrackIds = trackIds.filter((trackId) => !tracksById.has(trackId));
+
+    if (missingTrackIds.length > 0) {
+      if (!libraryDatabase.isSupported()) {
+        reportLibraryPageError(
+          new Error('IndexedDB is unavailable for tracks outside the in-memory library page.')
+        );
+        setStorageError(true);
+      } else {
+        try {
+          const missingTracks = await libraryDatabase.getTracksByIds(missingTrackIds);
+          missingTracks.forEach((track) => tracksById.set(track.id, track));
+        } catch (error) {
+          reportLibraryPageError(error);
+          setStorageError(true);
+        }
+      }
+    }
+
+    return trackIds
+      .map((trackId) => tracksById.get(trackId))
+      .filter((track): track is Track => Boolean(track));
+  };
+
+  const handlePlayFavorites = async () => {
+    const tracks = await resolveLibraryTracks(favoriteTrackIds, favoriteSourceTracks);
     if (tracks.length === 0) return;
 
     clearPlaylist();
@@ -361,8 +650,8 @@ export const Library = ({
     setPlaylistModalRequest({ type: 'edit', playlist });
   };
 
-  const playSavedPlaylist = (playlistId: string) => {
-    loadPlaylist(playlistId);
+  const playSavedPlaylist = async (playlistId: string) => {
+    await loadPlaylist(playlistId);
     const tracks = usePlayerStore.getState().playlistTracks;
     if (tracks[0]) setTrack(tracks[0], 'playlist');
   };
@@ -428,10 +717,11 @@ export const Library = ({
     };
   }, [openPlaylistActionsId]);
 
-  const playAlbum = (album: (typeof albums)[number]) => {
-    const tracks = album.trackIds
-      .map((trackId) => albumTracksById.get(trackId))
-      .filter((track): track is (typeof libraryTracks)[number] => Boolean(track));
+  const playAlbum = async (album: (typeof albums)[number]) => {
+    const tracks = await resolveLibraryTracks(album.trackIds, [
+      ...libraryTracks,
+      ...playlistTracks,
+    ]);
     if (tracks.length === 0) return;
 
     clearPlaylist();
@@ -439,33 +729,42 @@ export const Library = ({
     setTrack(tracks[0], 'playlist');
   };
 
-  const getAlbumDuration = (album: (typeof albums)[number]) =>
-    album.trackIds.reduce(
+  const availableLibraryTrackIds = useMemo(
+    () => new Set([...libraryTrackIds, ...libraryTracks.map((track) => track.id)]),
+    [libraryTrackIds, libraryTracks]
+  );
+  const getAlbumDuration = (album: (typeof albums)[number]) => {
+    if (album.trackIds.some((trackId) => !albumTracksById.has(trackId))) return 0;
+    return album.trackIds.reduce(
       (total, trackId) => total + (albumTracksById.get(trackId)?.durationSeconds ?? 0),
       0
     );
+  };
 
   const playlistSummaries = useMemo(
     () =>
       new Map(
         playlists.map((playlist) => {
-          const availableTracks = playlist.trackIds
+          const cachedTracks = playlist.trackIds
             .map((trackId) => albumTracksById.get(trackId))
             .filter((track): track is Track => Boolean(track));
+          const availableCount = playlist.trackIds.filter((trackId) =>
+            availableLibraryTrackIds.has(trackId)
+          ).length;
 
           return [
             playlist.id,
             {
-              availableCount: availableTracks.length,
-              duration: availableTracks.reduce(
-                (total, track) => total + (track.durationSeconds ?? 0),
-                0
-              ),
+              availableCount,
+              duration:
+                cachedTracks.length === playlist.trackIds.length
+                  ? cachedTracks.reduce((total, track) => total + (track.durationSeconds ?? 0), 0)
+                  : null,
             },
           ] as const;
         })
       ),
-    [albumTracksById, playlists]
+    [albumTracksById, availableLibraryTrackIds, playlists]
   );
   const normalizedPlaylistSearchQuery = playlistSearchQuery.trim().toLowerCase();
   const visiblePlaylists = useMemo(
@@ -536,9 +835,9 @@ export const Library = ({
       : activeTab === 'library' && librarySection === 'lyrics'
         ? savedLyricsSongs.length
         : activeTab === 'library'
-          ? libraryTracks.length
+          ? libraryTrackIds.length || libraryTracks.length
           : activeTab === 'favorites'
-            ? sourceLibraryTracks.length
+            ? favoriteTrackIds.length
             : playlistTracks.length;
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -672,7 +971,7 @@ export const Library = ({
         </div>
 
         <div className="flex w-full md:w-auto flex-wrap gap-3">
-          {activeTab === 'favorites' && sourceLibraryTracks.length > 0 && (
+          {activeTab === 'favorites' && favoriteTrackIds.length > 0 && (
             <button
               onClick={handlePlayFavorites}
               className={`inline-flex items-center justify-center gap-2 rounded-full px-5 py-3 text-[10px] font-black uppercase tracking-[0.28em] shadow-xl transition-all hover:scale-[1.02] ${addMusicButtonClass}`}
@@ -727,7 +1026,7 @@ export const Library = ({
                   Archivos largos
                 </p>
                 <h3 className="mt-1 text-lg font-black text-[var(--text-main)]">
-                  {longTracks.length} pistas de más de 15 minutos
+                  {longTrackCount} pistas de más de 15 minutos
                 </h3>
                 <p className="mt-1 text-sm text-[var(--text-muted)]">
                   Pueden ser álbumes completos, conciertos, mixes o podcasts.
@@ -735,7 +1034,15 @@ export const Library = ({
               </div>
               <Clock3 className="shrink-0 text-[var(--accent-secondary)]" size={22} />
             </div>
-            {longTracks.length > 0 ? (
+            {isLongTracksLoading ? (
+              <p role="status" className="mt-4 text-sm text-[var(--text-muted)]">
+                Buscando archivos largos…
+              </p>
+            ) : isLongTracksFailed ? (
+              <p role="alert" className="mt-4 text-sm text-red-300">
+                No se pudieron consultar los archivos largos.
+              </p>
+            ) : longTracks.length > 0 ? (
               <div className="mt-4 space-y-2">
                 {longTracks.slice(0, 5).map((track) => (
                   <button
@@ -805,7 +1112,11 @@ export const Library = ({
               }
             />
 
-            {savedLyricsSongs.length === 0 ? (
+            {savedLyricsSongs.length === 0 && isIndexedLyricsLoading ? (
+              <p role="status" className="mt-4 py-8 text-center text-sm text-[var(--text-muted)]">
+                Cargando letras guardadas…
+              </p>
+            ) : savedLyricsSongs.length === 0 ? (
               <EmptyState
                 title="No hay lyrics guardadas"
                 description="Las canciones con letras guardadas aparecerán aquí para encontrarlas rápidamente."
@@ -861,7 +1172,7 @@ export const Library = ({
               <button
                 type="button"
                 onClick={openAlbumModal}
-                disabled={libraryTracks.length === 0}
+                disabled={libraryTrackIds.length === 0 && libraryTracks.length === 0}
                 className="rounded-full bg-[var(--accent-primary)] px-3 py-2 text-[10px] font-black text-[var(--bg-main)] disabled:opacity-40"
               >
                 Crear álbum
@@ -877,10 +1188,12 @@ export const Library = ({
                     <button
                       type="button"
                       onClick={() => updateLibrarySection('tracks')}
-                      disabled={libraryTracks.length === 0}
+                      disabled={libraryTrackIds.length === 0 && libraryTracks.length === 0}
                       className="mt-4 rounded-full border border-[var(--glass-border)] px-4 py-2 text-xs font-black text-[var(--text-main)] disabled:opacity-40"
                     >
-                      {libraryTracks.length === 0 ? 'Agrega música primero' : 'Ver canciones'}
+                      {libraryTrackIds.length === 0 && libraryTracks.length === 0
+                        ? 'Agrega música primero'
+                        : 'Ver canciones'}
                     </button>
                   }
                   className="rounded-3xl border-2 border-dashed border-[var(--glass-border)] px-5 py-10 md:col-span-2"
@@ -907,14 +1220,19 @@ export const Library = ({
                         {getAlbumDuration(album) > 0
                           ? `${formatDuration(getAlbumDuration(album))} · `
                           : ''}
-                        {album.trackIds.filter((trackId) => albumTracksById.has(trackId)).length}{' '}
+                        {
+                          album.trackIds.filter((trackId) => availableLibraryTrackIds.has(trackId))
+                            .length
+                        }{' '}
                         canciones
                       </p>
                     </div>
                     <button
                       type="button"
                       onClick={() => playAlbum(album)}
-                      disabled={!album.trackIds.some((trackId) => albumTracksById.has(trackId))}
+                      disabled={
+                        !album.trackIds.some((trackId) => availableLibraryTrackIds.has(trackId))
+                      }
                       aria-label={`Reproducir álbum ${album.name}`}
                       className="rounded-full p-2 text-[var(--accent-primary)] hover:bg-[var(--accent-primary)]/10 disabled:opacity-40"
                     >
@@ -1194,15 +1512,15 @@ export const Library = ({
               </div>
 
               {/* LISTADO: El padding inferior 'pb-72' asegura que el scroll no choque con la PlayerBar + MobileTabs */}
-              <div className="flex flex-col mt-4 gap-1 pb-72 md:pb-40">
-                {libraryTracks.length === 0 ? (
+              <div id="library-track-list" className="flex flex-col mt-4 gap-1 pb-72 md:pb-40">
+                {libraryTrackIds.length === 0 && libraryTracks.length === 0 ? (
                   <div className="py-24 text-center border-2 border-dashed border-[var(--glass-border)] rounded-[40px] flex flex-col items-center gap-4">
                     <p className="text-[var(--text-muted)] font-medium">
                       Sube archivos MP3 para empezar.
                     </p>
                   </div>
                 ) : (activeTab === 'favorites' || showFavoritesOnly) &&
-                  sourceLibraryTracks.length === 0 ? (
+                  favoriteTrackIds.length === 0 ? (
                   <div className="py-20 text-center border-2 border-dashed border-[var(--glass-border)] rounded-[40px] flex flex-col items-center gap-5 bg-[var(--glass-bg)]/70">
                     <div className="flex h-16 w-16 items-center justify-center rounded-full bg-[color-mix(in_srgb,var(--accent-primary)_15%,transparent)] text-[var(--accent-primary)] shadow-[0_18px_38px_rgba(0,0,0,0.12)]">
                       <Heart size={28} fill="currentColor" />
@@ -1226,6 +1544,10 @@ export const Library = ({
                       {activeTab === 'favorites' ? 'Ir a la biblioteca' : 'Volver a la biblioteca'}
                     </button>
                   </div>
+                ) : isIndexedPageLoading ? (
+                  <p role="status" className="py-12 text-center text-sm text-[var(--text-muted)]">
+                    Cargando pistas…
+                  </p>
                 ) : visibleLibraryTracks.length === 0 ? (
                   <div className="py-24 text-center border-2 border-dashed border-[var(--glass-border)] rounded-[40px] flex flex-col items-center gap-4">
                     <p className="text-[var(--text-muted)] font-medium">
@@ -1239,7 +1561,7 @@ export const Library = ({
                     </button>
                   </div>
                 ) : (
-                  librarySongs.map((track, index) => {
+                  visibleLibrarySongs.map((track, index) => {
                     const isSelected = currentTrack?.id === track.id;
                     const isInPlaylist = playlistTrackIdSet.has(track.id);
                     const isFavorite = favoriteTrackIds.includes(track.id);
@@ -1296,7 +1618,7 @@ export const Library = ({
                                   : 'text-[var(--text-muted)] group-hover:opacity-0'
                               }`}
                             >
-                              {index + 1}
+                              {activeTrackPageIndex * TRACKS_PER_PAGE + index + 1}
                             </span>
                           )}
                           <div
@@ -1470,6 +1792,57 @@ export const Library = ({
                     );
                   })
                 )}
+                {visibleLibrarySongs.length > 0 && (
+                  <p
+                    ref={loadedTrackStatusRef}
+                    role="status"
+                    tabIndex={-1}
+                    className="py-2 text-center text-xs text-[var(--text-muted)]"
+                  >
+                    {databasePagingEnabled ? (
+                      <>
+                        Página {activeTrackPageIndex + 1}. Mostrando pistas{' '}
+                        {activeTrackPageIndex * TRACKS_PER_PAGE + 1} a{' '}
+                        {activeTrackPageIndex * TRACKS_PER_PAGE + visibleLibrarySongs.length}
+                        {!normalizedQuery &&
+                          pageTrackIds === undefined &&
+                          ` de ${libraryTrackIds.length}.`}
+                      </>
+                    ) : (
+                      <>
+                        Página {activeTrackPageIndex + 1} de {trackPageCount}. Mostrando pistas{' '}
+                        {activeTrackPageIndex * TRACKS_PER_PAGE + 1} a{' '}
+                        {activeTrackPageIndex * TRACKS_PER_PAGE + visibleLibrarySongs.length} de{' '}
+                        {librarySongs.length}.
+                      </>
+                    )}
+                  </p>
+                )}
+                {(hasPreviousTrackPage || hasNextTrackPage) && (
+                  <nav
+                    aria-label="Paginación de pistas"
+                    className="mt-3 flex items-center justify-center gap-3"
+                  >
+                    <button
+                      type="button"
+                      aria-controls="library-track-list"
+                      onClick={() => changeTrackPage(activeTrackPageIndex - 1)}
+                      disabled={!hasPreviousTrackPage}
+                      className="rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg)] px-5 py-3 text-xs font-bold text-[var(--text-main)] transition-colors hover:bg-[var(--bg-elevated)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      Página anterior
+                    </button>
+                    <button
+                      type="button"
+                      aria-controls="library-track-list"
+                      onClick={() => changeTrackPage(activeTrackPageIndex + 1)}
+                      disabled={!hasNextTrackPage || isIndexedPageLoading}
+                      className="rounded-full border border-[var(--glass-border)] bg-[var(--glass-bg)] px-5 py-3 text-xs font-bold text-[var(--text-main)] transition-colors hover:bg-[var(--bg-elevated)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      Página siguiente
+                    </button>
+                  </nav>
+                )}
               </div>
             </>
           ) : (
@@ -1539,7 +1912,7 @@ export const Library = ({
                               </p>
                               <p className="truncate text-[11px] text-[var(--text-muted)]">
                                 {availableCount} de {playlist.trackIds.length} canciones ·{' '}
-                                {summary && summary.duration > 0
+                                {summary?.duration !== null && summary?.duration !== undefined
                                   ? formatDuration(summary.duration)
                                   : 'Duración pendiente'}
                               </p>
@@ -1600,18 +1973,19 @@ export const Library = ({
                               </button>
                               <button
                                 type="button"
-                                onClick={() => {
-                                  const coverTrack = playlist.trackIds
-                                    .map((trackId) =>
-                                      libraryTracks.find((track) => track.id === trackId)
-                                    )
-                                    .find((track): track is Track => Boolean(track));
+                                onClick={async () => {
+                                  const [coverTrack] = await resolveLibraryTracks(
+                                    playlist.trackIds,
+                                    [...libraryTracks, ...playlistTracks]
+                                  );
                                   if (!coverTrack) return;
                                   setPlaylistCoverTargetId(playlist.id);
                                   setCoverSearchTrack(coverTrack);
                                 }}
                                 disabled={
-                                  !playlist.trackIds.some((trackId) => albumTracksById.has(trackId))
+                                  !playlist.trackIds.some((trackId) =>
+                                    availableLibraryTrackIds.has(trackId)
+                                  )
                                 }
                                 aria-label={`Cambiar portada de ${playlist.name}`}
                                 title="Cambiar portada"
@@ -1720,13 +2094,14 @@ export const Library = ({
                                     role="menuitem"
                                     disabled={
                                       !playlist.trackIds.some((trackId) =>
-                                        albumTracksById.has(trackId)
+                                        availableLibraryTrackIds.has(trackId)
                                       )
                                     }
-                                    onClick={() => {
-                                      const coverTrack = playlist.trackIds
-                                        .map((trackId) => albumTracksById.get(trackId))
-                                        .find((track): track is Track => Boolean(track));
+                                    onClick={async () => {
+                                      const [coverTrack] = await resolveLibraryTracks(
+                                        playlist.trackIds,
+                                        [...libraryTracks, ...playlistTracks]
+                                      );
                                       if (coverTrack) {
                                         setPlaylistCoverTargetId(playlist.id);
                                         setCoverSearchTrack(coverTrack);

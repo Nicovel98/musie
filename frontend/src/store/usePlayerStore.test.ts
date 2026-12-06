@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { get, set } from 'idb-keyval';
 import {
   DEFAULT_EQ_BANDS,
@@ -9,6 +9,7 @@ import {
   getEqPreset,
 } from './eq';
 import { usePlayerStore } from './usePlayerStore';
+import { libraryDatabase } from './libraryDatabase';
 
 vi.mock('idb-keyval', () => {
   const storage = new Map<string, unknown>();
@@ -79,9 +80,15 @@ describe('audio equalizer presets', () => {
 });
 
 describe('usePlayerStore favorites', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
   beforeEach(async () => {
     usePlayerStore.setState({
       libraryTracks: [],
+      libraryTrackIds: [],
       playlistTracks: [],
       favoriteTrackIds: [],
       playlists: [],
@@ -119,6 +126,74 @@ describe('usePlayerStore favorites', () => {
 
     usePlayerStore.getState().clearFavorites();
     expect(usePlayerStore.getState().favoriteTrackIds).toEqual([]);
+  });
+
+  it('persists album and playlist mutations without rewriting the library', () => {
+    vi.spyOn(libraryDatabase, 'isSupported').mockReturnValue(true);
+    const putCollection = vi.spyOn(libraryDatabase, 'putCollection').mockResolvedValue();
+    const deleteCollection = vi.spyOn(libraryDatabase, 'deleteCollection').mockResolvedValue();
+
+    const store = usePlayerStore.getState();
+    store.createAlbum({
+      name: 'Album',
+      artist: 'Artist',
+      coverUrl: '',
+      trackIds: ['track-1'],
+    });
+    const albumId = usePlayerStore.getState().albums[0].id;
+    store.updateAlbum(albumId, { name: 'Updated album' });
+    store.deleteAlbum(albumId);
+
+    store.createPlaylist({
+      name: 'Playlist',
+      description: '',
+      coverUrl: '',
+      trackIds: ['track-1', 'track-2'],
+    });
+    const playlistId = usePlayerStore.getState().playlists[0].id;
+    store.updatePlaylist(playlistId, { name: 'Updated playlist' });
+    store.movePlaylistCollectionTrack(playlistId, 'track-2', 'up');
+    store.deletePlaylist(playlistId);
+
+    expect(putCollection).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'album',
+        value: expect.objectContaining({ id: albumId, name: 'Updated album' }),
+      })
+    );
+    expect(putCollection).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'playlist',
+        value: expect.objectContaining({
+          id: playlistId,
+          name: 'Updated playlist',
+          trackIds: ['track-2', 'track-1'],
+        }),
+      })
+    );
+    expect(deleteCollection).toHaveBeenCalledWith('album', albumId);
+    expect(deleteCollection).toHaveBeenCalledWith('playlist', playlistId);
+  });
+
+  it('coalesces repeated metadata changes into one database batch', async () => {
+    vi.spyOn(libraryDatabase, 'isSupported').mockReturnValue(true);
+    const updateTrackMetadataBatch = vi
+      .spyOn(libraryDatabase, 'updateTrackMetadataBatch')
+      .mockResolvedValue();
+    vi.useFakeTimers();
+
+    const store = usePlayerStore.getState();
+    store.updateTrackMetadata('track-1', { durationSeconds: 30 });
+    store.updateTrackMetadata('track-1', { playCount: 2 });
+    await vi.advanceTimersByTimeAsync(100);
+
+    expect(updateTrackMetadataBatch).toHaveBeenCalledOnce();
+    expect(updateTrackMetadataBatch).toHaveBeenCalledWith([
+      {
+        trackId: 'track-1',
+        metadata: { durationSeconds: 30, playCount: 2 },
+      },
+    ]);
   });
 
   it('persists favorites in storage and rehydrates them', async () => {
@@ -295,6 +370,7 @@ describe('usePlayerStore favorites', () => {
   });
 
   it('persists a shared audio blob once and restores it to both lists', async () => {
+    vi.spyOn(libraryDatabase, 'isSupported').mockReturnValue(false);
     const audioFile = new Blob(['audio'], { type: 'audio/mpeg' });
     const track = {
       id: 'track-1',
@@ -376,7 +452,7 @@ describe('usePlayerStore favorites', () => {
       shuffleEnabled: true,
       shuffleHistoryIds: ['stale-track'],
     });
-    usePlayerStore.getState().loadPlaylist(savedPlaylist.id);
+    await usePlayerStore.getState().loadPlaylist(savedPlaylist.id);
     expect(usePlayerStore.getState().playlistTracks.map((track) => track.id)).toEqual([
       'track-2',
       'track-1',
@@ -410,14 +486,15 @@ describe('usePlayerStore favorites', () => {
       'track-1',
     ]);
 
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(await get('musie-pwa-storage')).toMatchObject({
-      state: {
-        playlists: [
-          expect.objectContaining({ name: 'Road trip updated' }),
-          expect.objectContaining({ name: 'Road trip updated (copia)' }),
-        ],
-      },
+    await vi.waitFor(async () => {
+      expect(await get('musie-pwa-storage')).toMatchObject({
+        state: {
+          playlists: [
+            expect.objectContaining({ name: 'Road trip updated' }),
+            expect.objectContaining({ name: 'Road trip updated (copia)' }),
+          ],
+        },
+      });
     });
 
     usePlayerStore.getState().deletePlaylist(savedPlaylist.id);

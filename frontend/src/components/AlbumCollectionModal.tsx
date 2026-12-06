@@ -1,9 +1,14 @@
 import { useState } from 'react';
 import { X } from 'lucide-react';
+import {
+  getLibraryTrackById,
+  reportLibraryTrackBrowserError,
+  useLibraryTrackBrowser,
+} from '../hooks/useLibraryTrackBrowser';
 import type { AlbumCollection } from '../types/album';
 import type { Track } from '../types/track';
 import { formatDuration } from '../utils/time';
-import { IconButton, Modal } from './UIPrimitives';
+import { IconButton, Modal, SearchField } from './UIPrimitives';
 
 interface AlbumCollectionModalProps {
   tracks: Track[];
@@ -15,12 +20,20 @@ export const AlbumCollectionModal = ({ tracks, onClose, onCreate }: AlbumCollect
   const [albumName, setAlbumName] = useState('');
   const [albumArtist, setAlbumArtist] = useState('');
   const [albumTrackIds, setAlbumTrackIds] = useState<string[]>([]);
+  const [isSaving, setIsSaving] = useState(false);
+  const trackBrowser = useLibraryTrackBrowser(tracks);
 
-  const saveAlbum = () => {
+  const saveAlbum = async () => {
     const name = albumName.trim();
     if (!name || albumTrackIds.length === 0) return;
+    setIsSaving(true);
 
-    const firstTrack = tracks.find((track) => track.id === albumTrackIds[0]);
+    let firstTrack: Track | undefined;
+    try {
+      firstTrack = await getLibraryTrackById(albumTrackIds[0], [...trackBrowser.tracks, ...tracks]);
+    } catch (error) {
+      reportLibraryTrackBrowserError(error);
+    }
     onCreate({
       name,
       artist: albumArtist.trim() || firstTrack?.artist || 'Artista desconocido',
@@ -71,41 +84,90 @@ export const AlbumCollectionModal = ({ tracks, onClose, onCreate }: AlbumCollect
         <p className="mt-5 text-xs font-black uppercase tracking-[0.2em] text-[var(--text-muted)]">
           Añadir canciones en orden
         </p>
-        <div className="mt-3 space-y-2">
-          {tracks.map((track) => {
-            const selected = albumTrackIds.includes(track.id);
-            return (
-              <label
-                key={track.id}
-                className="flex cursor-pointer items-center gap-3 rounded-2xl border border-[var(--glass-border)] p-2"
-              >
-                <input
-                  type="checkbox"
-                  checked={selected}
-                  onChange={() =>
-                    setAlbumTrackIds((ids) =>
-                      selected ? ids.filter((id) => id !== track.id) : [...ids, track.id]
-                    )
-                  }
-                  className="accent-[var(--accent-primary)]"
-                />
-                <img
-                  src={track.coverUrl}
-                  alt=""
-                  loading="lazy"
-                  decoding="async"
-                  className="h-9 w-9 rounded-lg object-cover"
-                />
-                <span className="min-w-0 flex-1 truncate text-sm font-semibold text-[var(--text-main)]">
-                  {track.title}
-                </span>
-                <span className="text-xs text-[var(--text-muted)]">
-                  {formatDuration(track.durationSeconds)}
-                </span>
-              </label>
-            );
-          })}
+        <SearchField
+          value={trackBrowser.query}
+          onChange={(event) => trackBrowser.setQuery(event.target.value)}
+          placeholder="Título o artista"
+          label="Buscar canciones"
+          className="mt-3 flex items-center gap-3 rounded-2xl border border-[var(--glass-border)] bg-[var(--bg-elevated)] px-3 py-2"
+          inputClassName="w-full bg-transparent text-xs font-semibold text-[var(--text-main)] outline-none placeholder:text-[var(--text-muted)]"
+        />
+        <div aria-busy={trackBrowser.isLoading} className="mt-3 max-h-80 space-y-2 overflow-y-auto">
+          {trackBrowser.isLoading ? (
+            <p role="status" className="py-6 text-center text-xs text-[var(--text-muted)]">
+              Cargando canciones…
+            </p>
+          ) : trackBrowser.failed ? (
+            <p role="alert" className="py-6 text-center text-xs text-red-400">
+              No se pudieron cargar las canciones de la biblioteca.
+            </p>
+          ) : trackBrowser.tracks.length === 0 ? (
+            <p className="py-6 text-center text-xs text-[var(--text-muted)]">
+              {trackBrowser.query
+                ? 'No hay canciones que coincidan con la búsqueda.'
+                : 'No hay canciones disponibles.'}
+            </p>
+          ) : (
+            trackBrowser.tracks.map((track) => {
+              const selected = albumTrackIds.includes(track.id);
+              return (
+                <label
+                  key={track.id}
+                  className="flex cursor-pointer items-center gap-3 rounded-2xl border border-[var(--glass-border)] p-2"
+                >
+                  <input
+                    type="checkbox"
+                    aria-label={`Add ${track.title} to album`}
+                    checked={selected}
+                    onChange={() =>
+                      setAlbumTrackIds((ids) =>
+                        selected ? ids.filter((id) => id !== track.id) : [...ids, track.id]
+                      )
+                    }
+                    className="accent-[var(--accent-primary)]"
+                  />
+                  <img
+                    src={track.coverUrl}
+                    alt=""
+                    loading="lazy"
+                    decoding="async"
+                    className="h-9 w-9 rounded-lg object-cover"
+                  />
+                  <span className="min-w-0 flex-1 truncate text-sm font-semibold text-[var(--text-main)]">
+                    {track.title}
+                  </span>
+                  <span className="text-xs text-[var(--text-muted)]">
+                    {formatDuration(track.durationSeconds)}
+                  </span>
+                </label>
+              );
+            })
+          )}
         </div>
+        <p role="status" className="mt-2 text-center text-[10px] text-[var(--text-muted)]">
+          Página {trackBrowser.pageIndex + 1}
+          {trackBrowser.pageCount ? ` de ${trackBrowser.pageCount}` : ''}
+        </p>
+        {(trackBrowser.hasPreviousPage || trackBrowser.hasNextPage) && (
+          <nav aria-label="Paginación de canciones" className="mt-2 flex justify-center gap-2">
+            <button
+              type="button"
+              onClick={trackBrowser.previousPage}
+              disabled={!trackBrowser.hasPreviousPage}
+              className="rounded-full border border-[var(--glass-border)] px-3 py-2 text-[10px] font-bold text-[var(--text-main)] disabled:opacity-40"
+            >
+              Anterior
+            </button>
+            <button
+              type="button"
+              onClick={trackBrowser.nextPage}
+              disabled={!trackBrowser.hasNextPage || trackBrowser.isLoading}
+              className="rounded-full border border-[var(--glass-border)] px-3 py-2 text-[10px] font-bold text-[var(--text-main)] disabled:opacity-40"
+            >
+              Siguiente
+            </button>
+          </nav>
+        )}
       </div>
       <footer className="flex justify-end gap-2 border-t border-[var(--glass-border)] p-4">
         <button
@@ -118,10 +180,10 @@ export const AlbumCollectionModal = ({ tracks, onClose, onCreate }: AlbumCollect
         <button
           type="button"
           onClick={saveAlbum}
-          disabled={!albumName.trim() || albumTrackIds.length === 0}
+          disabled={!albumName.trim() || albumTrackIds.length === 0 || isSaving}
           className="rounded-full bg-[var(--accent-primary)] px-4 py-2 text-xs font-black text-[var(--bg-main)] disabled:opacity-40"
         >
-          Guardar álbum
+          {isSaving ? 'Guardando…' : 'Guardar álbum'}
         </button>
       </footer>
     </Modal>

@@ -16,7 +16,9 @@ import {
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { usePlayerStore } from '../store/usePlayerStore';
+import { libraryDatabase } from '../store/libraryDatabase';
 import { useLyrics } from '../hooks/useLyrics';
+import { reportClientError } from '../services/errorReporter';
 import { lyricsToText, parseLyricsText } from '../types/lyrics';
 import { buildLetrasSearchUrl } from '../utils/letrasUrl';
 import type { Track } from '../types/track';
@@ -30,6 +32,7 @@ export const LyricsView = ({ selectedTrack = null, setSelectedTrack }: LyricsVie
   const {
     currentTrack,
     libraryTracks,
+    libraryTrackIds,
     favoriteTrackIds,
     isPlaying,
     seek,
@@ -41,6 +44,7 @@ export const LyricsView = ({ selectedTrack = null, setSelectedTrack }: LyricsVie
     useShallow((state) => ({
       currentTrack: state.currentTrack,
       libraryTracks: state.libraryTracks,
+      libraryTrackIds: state.libraryTrackIds,
       favoriteTrackIds: state.favoriteTrackIds,
       isPlaying: state.isPlaying,
       seek: state.seek,
@@ -53,9 +57,47 @@ export const LyricsView = ({ selectedTrack = null, setSelectedTrack }: LyricsVie
   const displayTrack = selectedTrack;
   const [lyricsSearchQuery, setLyricsSearchQuery] = useState('');
   const [saveFeedback, setSaveFeedback] = useState('');
+  const [indexedLyricsResult, setIndexedLyricsResult] = useState<{
+    libraryTracks: Track[];
+    libraryTrackIds: string[];
+    tracks: Track[];
+    error: boolean;
+  } | null>(null);
+  const hasIndexedLibrary = libraryDatabase.isSupported();
+  const isLyricsResultCurrent =
+    indexedLyricsResult?.libraryTracks === libraryTracks &&
+    indexedLyricsResult.libraryTrackIds === libraryTrackIds;
+  const lyricsCatalogLoading = hasIndexedLibrary && !isLyricsResultCurrent;
+  const lyricsCatalogError = Boolean(isLyricsResultCurrent && indexedLyricsResult?.error);
+  useEffect(() => {
+    if (!hasIndexedLibrary) return;
+
+    let isActive = true;
+    void libraryDatabase
+      .getTracksWithLyrics()
+      .then((tracks) => {
+        if (isActive) {
+          setIndexedLyricsResult({ libraryTracks, libraryTrackIds, tracks, error: false });
+        }
+      })
+      .catch((error: unknown) => {
+        if (!isActive) return;
+        reportClientError('persistence', 'library-page', error);
+        setIndexedLyricsResult({ libraryTracks, libraryTrackIds, tracks: [], error: true });
+      });
+
+    return () => {
+      isActive = false;
+    };
+  }, [hasIndexedLibrary, libraryTrackIds, libraryTracks]);
   const lyricsTracks = useMemo(
-    () => libraryTracks.filter((track) => track.lyrics),
-    [libraryTracks]
+    () =>
+      hasIndexedLibrary
+        ? isLyricsResultCurrent
+          ? (indexedLyricsResult?.tracks ?? [])
+          : []
+        : libraryTracks.filter((track) => track.lyrics),
+    [hasIndexedLibrary, indexedLyricsResult, isLyricsResultCurrent, libraryTracks]
   );
   const filteredLyricsTracks = useMemo(() => {
     const query = lyricsSearchQuery.trim().toLowerCase();
@@ -231,6 +273,16 @@ export const LyricsView = ({ selectedTrack = null, setSelectedTrack }: LyricsVie
               className="w-full bg-transparent text-sm text-[var(--text-main)] outline-none placeholder:text-[var(--text-muted)]"
             />
           </label>
+          {lyricsCatalogLoading && (
+            <p role="status" className="mt-4 text-sm text-[var(--text-muted)]">
+              Cargando canciones con lyrics…
+            </p>
+          )}
+          {lyricsCatalogError && (
+            <p role="alert" className="mt-4 text-sm text-amber-400">
+              No se pudo cargar el catálogo de lyrics local.
+            </p>
+          )}
           <div className="mt-4 grid max-h-[45vh] gap-2 overflow-y-auto text-left sm:grid-cols-2">
             {filteredLyricsTracks.map((track) => (
               <button
@@ -246,7 +298,7 @@ export const LyricsView = ({ selectedTrack = null, setSelectedTrack }: LyricsVie
               </button>
             ))}
           </div>
-          {filteredLyricsTracks.length === 0 && (
+          {!lyricsCatalogLoading && !lyricsCatalogError && filteredLyricsTracks.length === 0 && (
             <p className="mt-4 text-sm text-[var(--text-muted)]">
               No hay canciones con lyrics que coincidan con la búsqueda.
             </p>

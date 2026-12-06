@@ -137,8 +137,15 @@ en `frontend/src/utils/` y `frontend/src/services/`.
 - Zustand coordina la biblioteca, la cola, la reproducción y las preferencias.
 - IndexedDB conserva el estado local y los datos de audio importados. El esquema
   persistido está versionado y se migra al rehidratar la aplicación.
+- El catálogo completo se consulta y pagina desde IndexedDB; Zustand conserva
+  los IDs de la biblioteca y una caché de hasta 100 pistas. Los respaldos
+  recorren el catálogo completo solo cuando se solicitan.
 - El navegador puede limitar o eliminar almacenamiento local. Exporta un
   respaldo periódicamente si necesitas conservar playlists y preferencias.
+- En **Ajustes → Almacenamiento del navegador** puedes consultar la estimación
+  de espacio y, si el navegador lo permite, solicitar almacenamiento persistente.
+  La solicitud requiere una acción explícita y puede ser denegada; no garantiza
+  que el navegador conserve los datos indefinidamente.
 - **Ajustes → Descargar respaldo** genera un JSON con metadatos de canciones,
   playlists, álbumes, favoritos y preferencias del reproductor.
 - El respaldo JSON no contiene los archivos de audio ni las portadas guardadas

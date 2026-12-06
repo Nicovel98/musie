@@ -1,6 +1,6 @@
 /** @vitest-environment jsdom */
 
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { PlaylistCollection } from '../types/playlist';
 import type { Track } from '../types/track';
@@ -38,7 +38,7 @@ describe('PlaylistCollectionModal', () => {
     cleanup();
   });
 
-  it('creates a playlist from its selected tracks without changing the queue', () => {
+  it('creates a playlist from its selected tracks without changing the queue', async () => {
     const onCreate = vi.fn();
     const onClose = vi.fn();
     render(
@@ -58,16 +58,18 @@ describe('PlaylistCollectionModal', () => {
     });
     fireEvent.click(screen.getByRole('button', { name: 'Guardar playlist' }));
 
-    expect(onCreate).toHaveBeenCalledWith({
-      name: 'New playlist',
-      description: '',
-      coverUrl: '/second.jpg',
-      trackIds: ['track-2'],
+    await waitFor(() => {
+      expect(onCreate).toHaveBeenCalledWith({
+        name: 'New playlist',
+        description: '',
+        coverUrl: '/second.jpg',
+        trackIds: ['track-2'],
+      });
     });
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it('persists edited track order through the playlist callbacks', () => {
+  it('persists edited track order through the playlist callbacks', async () => {
     const onMoveTrack = vi.fn();
     const onUpdate = vi.fn();
     render(
@@ -86,11 +88,13 @@ describe('PlaylistCollectionModal', () => {
     expect(onMoveTrack).toHaveBeenCalledWith('playlist-1', 'track-2', 'up');
 
     fireEvent.click(screen.getByRole('button', { name: 'Guardar cambios' }));
-    expect(onUpdate).toHaveBeenLastCalledWith('playlist-1', {
-      name: 'Saved playlist',
-      description: 'Original description',
-      coverUrl: '/second.jpg',
-      trackIds: ['track-2', 'track-1'],
+    await waitFor(() => {
+      expect(onUpdate).toHaveBeenLastCalledWith('playlist-1', {
+        name: 'Saved playlist',
+        description: 'Original description',
+        coverUrl: '/second.jpg',
+        trackIds: ['track-2', 'track-1'],
+      });
     });
   });
 });

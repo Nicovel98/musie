@@ -119,7 +119,8 @@ function App() {
   const setTrack = usePlayerStore((state) => state.setTrack);
   const optimizeStoredCovers = usePlayerStore((state) => state.optimizeStoredCovers);
   const storedTrackCount = usePlayerStore(
-    (state) => state.libraryTracks.length + state.playlistTracks.length
+    (state) =>
+      (state.libraryTrackIds.length || state.libraryTracks.length) + state.playlistTracks.length
   );
   useProgress();
   const isSmallHeight = useMediaQuery('(max-height: 639px)');

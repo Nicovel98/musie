@@ -4,7 +4,8 @@ import heroThumbnail from '../assets/hero.png';
 import type { AlbumCollection } from '../types/album';
 import type { PlaylistCollection } from '../types/playlist';
 import type { Track } from '../types/track';
-import { reportClientError } from '../services/errorReporter';
+import { reportClientError, type ErrorContext } from '../services/errorReporter';
+import { libraryDatabase } from './libraryDatabase';
 import { DEFAULT_EQ_BANDS, DEFAULT_EQ_PRESET, type EqBand, type EqPresetName } from './eq';
 import { optimizeCoverUrl } from './trackMetadata';
 
@@ -15,6 +16,8 @@ type PersistedTrack = Omit<Track, 'fileData'>;
 
 export interface PersistedPlayerState {
   libraryTracks: PersistedTrack[];
+  libraryTrackIds?: string[];
+  libraryCatalogCompacted?: boolean;
   playlistTracks: PersistedTrack[];
   audioFiles: Record<string, Blob>;
   favoriteTrackIds: string[];
@@ -36,6 +39,7 @@ export interface PersistedPlayerState {
 
 interface PersistablePlayerState {
   libraryTracks: Track[];
+  libraryTrackIds: string[];
   playlistTracks: Track[];
   favoriteTrackIds: string[];
   volume: number;
@@ -56,10 +60,48 @@ interface PersistablePlayerState {
 }
 
 const MAX_PERSISTED_COVER_LENGTH = 350 * 1024;
-export const PERSISTED_STATE_VERSION = 9;
+export const MAX_CACHED_LIBRARY_TRACKS = 100;
+export const PERSISTED_STATE_VERSION = 10;
 let pendingStorageWrite = Promise.resolve();
 let storageWriteActive = false;
 let lastQueuedPersistedState: PersistedPlayerState | null = null;
+let isCatalogSnapshotCompacted = false;
+
+export const markLibraryCatalogCompacted = () => {
+  isCatalogSnapshotCompacted = true;
+  cachedPersistedInputs = null;
+  cachedPersistedState = null;
+};
+
+export const markLibraryCatalogUncompacted = () => {
+  isCatalogSnapshotCompacted = false;
+  cachedPersistedInputs = null;
+  cachedPersistedState = null;
+};
+
+const reportPersistenceError = (context: ErrorContext, error: unknown) => {
+  reportClientError('persistence', context, error);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('musie-storage-error'));
+  }
+};
+
+const areTrackIdSequencesEqual = (left: string[], right: string[]) =>
+  left.length === right.length && left.every((trackId, index) => trackId === right[index]);
+
+const migrateStoredLibrary = async (persistedState: unknown) => {
+  const state = migratePersistedPlayerState(persistedState);
+  const collections = [
+    ...state.albums.map((value) => ({ type: 'album' as const, value })),
+    ...state.playlists.map((value) => ({ type: 'playlist' as const, value })),
+  ];
+
+  return libraryDatabase.migrateLegacyData({
+    tracks: state.libraryTracks,
+    audioFiles: state.audioFiles,
+    collections,
+  });
+};
 
 const isQuotaError = (error: unknown) => {
   if (error instanceof DOMException && error.name === 'QuotaExceededError') return true;
@@ -117,7 +159,81 @@ const persistWithRecovery = async (name: string, value: StorageValue<PersistedPl
 export const playerStorage: PersistStorage<PersistedPlayerState> = {
   getItem: async (name) => {
     await pendingStorageWrite;
-    return (await get<StorageValue<PersistedPlayerState>>(name)) || null;
+    const storedValue = (await get<StorageValue<PersistedPlayerState>>(name)) || null;
+    if (!storedValue) return null;
+
+    if (storedValue.state.libraryCatalogCompacted) {
+      isCatalogSnapshotCompacted = true;
+      if (!libraryDatabase.isSupported()) {
+        reportPersistenceError(
+          'library-migration',
+          new Error('IndexedDB is unavailable for the compacted library catalog.')
+        );
+        return storedValue;
+      }
+
+      try {
+        const persistedIds = normalizeTrackIds(storedValue.state.libraryTrackIds);
+        const databaseIds = await libraryDatabase.getTrackIds();
+        if (
+          !Array.isArray(storedValue.state.libraryTrackIds) ||
+          !areTrackIdSequencesEqual(persistedIds, databaseIds)
+        ) {
+          reportPersistenceError(
+            'library-migration',
+            new Error('The compacted library catalog does not match its IndexedDB ID index.')
+          );
+        }
+      } catch (error) {
+        reportPersistenceError('library-migration', error);
+      }
+      return storedValue;
+    }
+
+    if (!libraryDatabase.isSupported()) return storedValue;
+
+    try {
+      const migration = await migrateStoredLibrary(storedValue.state);
+      if (migration.missingAudioTrackIds.length > 0) {
+        reportPersistenceError(
+          'library-migration',
+          new Error('Local audio data is missing after library migration.')
+        );
+        return storedValue;
+      }
+
+      const libraryTrackIds = await libraryDatabase.getTrackIds();
+      if (libraryTrackIds.length !== migration.trackCount) {
+        throw new Error('The migrated library ID index failed verification.');
+      }
+      const firstPage = await libraryDatabase.getTrackPage({
+        limit: Math.min(MAX_CACHED_LIBRARY_TRACKS, Math.max(1, libraryTrackIds.length)),
+        sort: 'recent',
+      });
+      const normalizedState = migratePersistedPlayerState(storedValue.state);
+      const compactedValue: StorageValue<PersistedPlayerState> = {
+        ...storedValue,
+        version: PERSISTED_STATE_VERSION,
+        state: {
+          ...normalizedState,
+          libraryTracks: firstPage.tracks,
+          libraryTrackIds,
+          libraryCatalogCompacted: true,
+          audioFiles: {},
+        },
+      };
+
+      if (Object.keys(normalizedState.audioFiles).length > 0) {
+        await libraryDatabase.markLegacyAudioCompacted();
+      }
+      await set(name, compactedValue);
+      markLibraryCatalogCompacted();
+      return compactedValue;
+    } catch (error) {
+      reportPersistenceError('library-migration', error);
+    }
+
+    return storedValue;
   },
   setItem: async (name, value) => {
     if (value.state === lastQueuedPersistedState) return;
@@ -307,6 +423,7 @@ const normalizePersistedEqPreset = (value: unknown): EqPresetName =>
 let cachedPersistedState: PersistedPlayerState | null = null;
 let cachedPersistedInputs: {
   libraryTracks: Track[];
+  libraryTrackIds: string[];
   playlistTracks: Track[];
   favoriteTrackIds: string[];
   volume: number;
@@ -323,13 +440,82 @@ let cachedPersistedInputs: {
   playbackContext: PlaybackContext;
   albums: AlbumCollection[];
   playlists: PlaylistCollection[];
+  libraryCatalogCompacted: boolean;
 } | null = null;
 
+let cachedTrackPayload: {
+  libraryTracksInput: Track[];
+  playlistTracksInput: Track[];
+  currentTrackInput: Track | null;
+  lastTrackInput: Track | null;
+  libraryTracks: PersistedTrack[];
+  playlistTracks: PersistedTrack[];
+  audioFiles: Record<string, Blob>;
+} | null = null;
+
+const getCachedTrackPayload = (state: PersistablePlayerState) => {
+  if (
+    cachedTrackPayload?.libraryTracksInput === state.libraryTracks &&
+    cachedTrackPayload.playlistTracksInput === state.playlistTracks &&
+    cachedTrackPayload.currentTrackInput === state.currentTrack &&
+    cachedTrackPayload.lastTrackInput === state.lastTrack
+  ) {
+    return cachedTrackPayload;
+  }
+
+  const audioFiles: Record<string, Blob> = {};
+  collectAudioFiles(state.libraryTracks, audioFiles);
+  collectAudioFiles(state.playlistTracks, audioFiles);
+  if (state.currentTrack) collectAudioFiles([state.currentTrack], audioFiles);
+  if (state.lastTrack) collectAudioFiles([state.lastTrack], audioFiles);
+
+  cachedTrackPayload = {
+    libraryTracksInput: state.libraryTracks,
+    playlistTracksInput: state.playlistTracks,
+    currentTrackInput: state.currentTrack,
+    lastTrackInput: state.lastTrack,
+    libraryTracks: state.libraryTracks.map(stripTrackFile),
+    playlistTracks: state.playlistTracks.map(stripTrackFile),
+    audioFiles,
+  };
+  return cachedTrackPayload;
+};
+
+const getPersistedAudioFiles = (
+  state: PersistablePlayerState,
+  fallback: Record<string, Blob>,
+  catalogCompacted: boolean
+) => {
+  if (!libraryDatabase.isSupported()) return fallback;
+
+  const audioFiles: Record<string, Blob> = {};
+  const catalogTrackIds = new Set(state.libraryTrackIds);
+  if (!catalogCompacted) {
+    collectAudioFiles(state.libraryTracks, audioFiles);
+  }
+  state.playlistTracks.forEach((track) => {
+    if (!catalogTrackIds.has(track.id) && track.fileData) audioFiles[track.id] = track.fileData;
+  });
+  if (state.currentTrack && !catalogTrackIds.has(state.currentTrack.id)) {
+    collectAudioFiles([state.currentTrack], audioFiles);
+  }
+  if (state.lastTrack && !catalogTrackIds.has(state.lastTrack.id)) {
+    collectAudioFiles([state.lastTrack], audioFiles);
+  }
+  return audioFiles;
+};
+
 export const createPersistedPlayerState = (state: PersistablePlayerState): PersistedPlayerState => {
+  const catalogCompacted = isCatalogSnapshotCompacted;
+  const libraryTrackIds =
+    state.libraryTrackIds.length === 0 && state.libraryTracks.length > 0
+      ? state.libraryTracks.map((track) => track.id)
+      : state.libraryTrackIds;
   const previous = cachedPersistedInputs;
   if (
     previous &&
     previous.libraryTracks === state.libraryTracks &&
+    previous.libraryTrackIds === state.libraryTrackIds &&
     previous.playlistTracks === state.playlistTracks &&
     previous.favoriteTrackIds === state.favoriteTrackIds &&
     previous.volume === state.volume &&
@@ -346,19 +532,17 @@ export const createPersistedPlayerState = (state: PersistablePlayerState): Persi
     previous.playbackContext === state.playbackContext &&
     previous.albums === state.albums &&
     previous.playlists === state.playlists &&
+    previous.libraryCatalogCompacted === catalogCompacted &&
     cachedPersistedState
   ) {
     return cachedPersistedState;
   }
 
-  const audioFiles: Record<string, Blob> = {};
-  collectAudioFiles(state.libraryTracks, audioFiles);
-  collectAudioFiles(state.playlistTracks, audioFiles);
-  if (state.currentTrack) collectAudioFiles([state.currentTrack], audioFiles);
-  if (state.lastTrack) collectAudioFiles([state.lastTrack], audioFiles);
+  const trackPayload = getCachedTrackPayload(state);
 
   cachedPersistedInputs = {
     libraryTracks: state.libraryTracks,
+    libraryTrackIds: state.libraryTrackIds,
     playlistTracks: state.playlistTracks,
     favoriteTrackIds: state.favoriteTrackIds,
     volume: state.volume,
@@ -375,11 +559,16 @@ export const createPersistedPlayerState = (state: PersistablePlayerState): Persi
     playbackContext: state.playbackContext,
     albums: state.albums,
     playlists: state.playlists,
+    libraryCatalogCompacted: catalogCompacted,
   };
   cachedPersistedState = {
-    libraryTracks: state.libraryTracks.map(stripTrackFile),
-    playlistTracks: state.playlistTracks.map(stripTrackFile),
-    audioFiles,
+    libraryTracks: catalogCompacted
+      ? trackPayload.libraryTracks.slice(-MAX_CACHED_LIBRARY_TRACKS)
+      : trackPayload.libraryTracks,
+    libraryTrackIds,
+    libraryCatalogCompacted: catalogCompacted,
+    playlistTracks: trackPayload.playlistTracks,
+    audioFiles: getPersistedAudioFiles(state, trackPayload.audioFiles, catalogCompacted),
     favoriteTrackIds: state.favoriteTrackIds,
     volume: state.volume,
     currentTrack: state.currentTrack ? stripTrackFile(state.currentTrack) : null,
@@ -413,9 +602,15 @@ export const migratePersistedPlayerState = (persistedState: unknown): PersistedP
     normalizePersistedTrackArray(state.lastTrack ? [state.lastTrack] : [])[0] ?? null;
   if (currentTrack) collectAudioFiles([currentTrack], audioFiles);
   if (lastTrack) collectAudioFiles([lastTrack], audioFiles);
+  const persistedLibraryTrackIds = normalizeTrackIds(state.libraryTrackIds);
 
   return {
     libraryTracks: libraryTracks.map(stripTrackFile),
+    libraryTrackIds:
+      persistedLibraryTrackIds.length > 0 || libraryTracks.length === 0
+        ? persistedLibraryTrackIds
+        : libraryTracks.map((track) => track.id),
+    libraryCatalogCompacted: state.libraryCatalogCompacted === true,
     playlistTracks: playlistTracks.map(stripTrackFile),
     audioFiles,
     favoriteTrackIds: normalizeTrackIds(state.favoriteTrackIds),
@@ -459,10 +654,15 @@ export const mergePersistedPlayerState = <T extends object>(
     normalizePersistedTrackArray(persisted.currentTrack ? [persisted.currentTrack] : [])[0] ?? null;
   if (lastTrack) collectAudioFiles([lastTrack], audioFiles);
   if (currentTrack) collectAudioFiles([currentTrack], audioFiles);
+  const persistedLibraryTrackIds = normalizeTrackIds(persisted.libraryTrackIds);
 
   return {
     ...currentState,
     libraryTracks: restoreTrackFiles(libraryTracks, audioFiles),
+    libraryTrackIds:
+      persistedLibraryTrackIds.length > 0 || libraryTracks.length === 0
+        ? persistedLibraryTrackIds
+        : libraryTracks.map((track) => track.id),
     playlistTracks: restoreTrackFiles(playlistTracks, audioFiles),
     currentTrack: currentTrack ? restoreTrackFiles([currentTrack], audioFiles)[0] : null,
     seek:

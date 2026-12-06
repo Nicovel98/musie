@@ -34,8 +34,22 @@ describe('Library favorites helpers', () => {
     expect(filtered.map((track) => track.id)).toEqual(['b', 'c']);
   });
 
+  it('preserves library order when filtering favorites with repeated favorite ids', () => {
+    const filtered = filterLibraryTracksByMode(tracks, ['c', 'b', 'b'], true, 'library');
+
+    expect(filtered.map((track) => track.id)).toEqual(['b', 'c']);
+  });
+
   it('sorts favorites by recency when recent mode is used', () => {
     const sorted = sortLibraryTracks(tracks, 'recent', ['a', 'b', 'c'], 'favorites');
+
+    expect(sorted.map((track) => track.id)).toEqual(['c', 'b', 'a']);
+  });
+
+  it('keeps recent-sort tie order for tracks with identical added timestamps', () => {
+    const sameTimestampTracks = tracks.map((track) => ({ ...track, addedAt: 1 }));
+
+    const sorted = sortLibraryTracks(sameTimestampTracks, 'recent', [], 'library');
 
     expect(sorted.map((track) => track.id)).toEqual(['c', 'b', 'a']);
   });
